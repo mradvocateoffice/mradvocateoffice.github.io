@@ -16,6 +16,10 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <!-- SheetJS (Excel Import/Export) CDN -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <!-- Firebase (Auth + Firestore database) -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 
   <style>
     body { font-family: 'Inter', sans-serif; }
@@ -90,7 +94,7 @@
         </form>
 
         <div class="mt-4 p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 text-center">
-          Demo credentials pre-filled. Works offline with localStorage & ready for your Firebase Console config.
+          <span id="login-hint">Demo mode: data is saved in this browser only. Add your Firebase config to use the cloud database.</span>
         </div>
       </div>
     </div>
@@ -166,7 +170,7 @@
       <input id="forgot-email" type="email" placeholder="admin@ronghanglaw.in" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg mb-4" />
       <div class="flex justify-end gap-2">
         <button onclick="closeModal('forgot-modal')" class="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
-        <button onclick="closeModal('forgot-modal'); showToast('Password recovery email sent!')" class="px-4 py-2 text-xs font-semibold bg-amber-500 text-slate-900 rounded-lg">Send Link</button>
+        <button onclick="sendResetLink()" class="px-4 py-2 text-xs font-semibold bg-amber-500 text-slate-900 rounded-lg">Send Link</button>
       </div>
     </div>
   </div>
@@ -180,11 +184,15 @@
   <script>
     /**
      * =========================================================================
-     * FIREBASE CONSOLE CONFIGURATION (Optional - Paste your own config here)
-     * 1. Go to https://console.firebase.google.com/
-     * 2. Create a project -> Add a Web App -> Copy firebaseConfig below.
-     * 3. By default, this app saves all data permanently in localStorage so it
-     *    works immediately offline and on GitHub Pages without any setup.
+     * STEP 1: PASTE YOUR FIREBASE CONFIG HERE (Firebase Console > Project
+     * settings > Your apps > Web app > "SDK setup and configuration" > Config)
+     *
+     * NOTE: This config is NOT a secret. Firebase web keys are meant to be
+     * public. Your data is protected by (1) Firebase Login and (2) Firestore
+     * Security Rules, so it is safe to keep this file on GitHub.
+     *
+     * While the values below still say "PASTE_...", the app runs in OFFLINE
+     * DEMO mode (browser storage only, no cloud).
      * =========================================================================
      */
     const firebaseConfig = {
@@ -195,6 +203,13 @@
       messagingSenderId: "PASTE_SENDER_ID",
       appId: "PASTE_APP_ID"
     };
+    const CLOUD = !String(firebaseConfig.apiKey).startsWith('PASTE');
+    let fbAuth = null, fbDb = null;
+    if (CLOUD) {
+      firebase.initializeApp(firebaseConfig);
+      fbAuth = firebase.auth();
+      fbDb = firebase.firestore();
+    }
 
     // --- THEMES ---
     const THEMES = {
@@ -257,7 +272,7 @@
         { id: 'TXN-2026-004', clientId: 'CL-2026-0005', applicationId: 'APP-2026-0005', amount: 1000, paymentMethod: 'Bank Transfer', paymentDate: '2026-03-22', notes: 'First installment' }
       ],
       documents: [
-        { id: 'DOC-1', clientId: 'CL-2026-0001', clientName: 'Rahul Teron', fileName: 'Aadhaar_Card_Rahul.pdf', docType: 'Identity Proof', uploadDate: '2026-01-12', fileSize: '420 KB', dataUrl: '' },
+        { id: 'DOC-1', clientId: 'CL-2026-0001', clientName: 'Rahul Teron', fileName: 'Affidavit_Rahul.docx', docType: 'Affidavit (.docx)', uploadDate: '2026-01-12', fileSize: '420 KB', dataUrl: '' },
         { id: 'DOC-2', clientId: 'CL-2026-0002', clientName: 'Amit Ronghang', fileName: 'PRC_Affidavit_Format.docx', docType: 'Affidavit (.docx)', uploadDate: '2026-02-05', fileSize: '38 KB', dataUrl: '' }
       ],
       eforms: [
@@ -272,7 +287,14 @@
     };
 
     // --- STATE MANAGEMENT ---
+    // Cloud mode: every record is saved as its own document in Firestore.
+    //   settings/main            -> office settings
+    //   clients/{id}, applications/{id}, payments/{id}, documents/{id},
+    //   services/{id}, eforms/{id}, activities/{id}
+    // Demo mode (no Firebase config): data stays in browser localStorage.
     const STORAGE_KEY = 'advocate_lcms_html_v1';
+    const COLLECTIONS = ['clients', 'applications', 'payments', 'documents', 'services', 'eforms', 'activities'];
+    const MAX_DOC_BYTES = 700 * 1024; // Firestore limit is 1 MB per record (base64 adds ~33%)
     let state = loadState();
     let currentPage = 'dashboard';
     let selectedClientId = null;
@@ -280,8 +302,17 @@
     let clientPaymentFilter = 'All';
     let paymentTab = 'All';
     let chartInstances = [];
+    let cloudSnapshot = {};   // what Firestore currently holds (to save only changes)
+    let syncTimer = null, syncing = false, syncAgain = false;
+
+    function emptyState() {
+      const s = JSON.parse(JSON.stringify(DEFAULT_STATE));
+      s.clients = []; s.applications = []; s.payments = []; s.documents = []; s.activities = [];
+      return s;
+    }
 
     function loadState() {
+      if (CLOUD) return emptyState(); // real data is loaded from Firestore after login
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) return JSON.parse(raw);
@@ -290,6 +321,11 @@
     }
 
     function saveState() {
+      if (CLOUD) {
+        clearTimeout(syncTimer);
+        syncTimer = setTimeout(syncToCloud, 600); // small delay groups quick changes
+        return;
+      }
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       } catch (e) {
@@ -297,8 +333,75 @@
       }
     }
 
+    const clean = (o) => JSON.parse(JSON.stringify(o)); // removes undefined (Firestore rejects it)
+
+    async function loadCloudState() {
+      const s = emptyState();
+      const setSnap = {};
+      const settingsDoc = await fbDb.collection('settings').doc('main').get();
+      let firstRun = !settingsDoc.exists;
+      if (settingsDoc.exists) {
+        s.settings = Object.assign({}, DEFAULT_STATE.settings, settingsDoc.data());
+        setSnap['settings/main'] = JSON.stringify(clean(s.settings));
+      }
+      for (const col of COLLECTIONS) {
+        const snap = await fbDb.collection(col).get();
+        const arr = [];
+        snap.forEach(d => { const data = Object.assign({}, d.data(), { id: d.id }); arr.push(data); setSnap[col + '/' + d.id] = JSON.stringify(clean(data)); });
+        if (!firstRun || arr.length) s[col] = arr;
+        else if (col === 'services' || col === 'eforms') s[col] = JSON.parse(JSON.stringify(DEFAULT_STATE[col]));
+      }
+      // newest first for lists that use a timestamp-like id
+      s.activities.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+      s.documents.sort((a, b) => String(b.uploadDate).localeCompare(String(a.uploadDate)));
+      state = s;
+      cloudSnapshot = setSnap;
+      if (firstRun) await syncToCloud(); // creates settings + default services in the cloud
+    }
+
+    async function syncToCloud() {
+      if (!CLOUD || !fbAuth.currentUser) return;
+      if (syncing) { syncAgain = true; return; }
+      syncing = true;
+      try {
+        const ops = [];
+        const wanted = {};
+        const sKey = 'settings/main';
+        const sJson = JSON.stringify(clean(state.settings));
+        wanted[sKey] = true;
+        if (cloudSnapshot[sKey] !== sJson) ops.push({ type: 'set', ref: fbDb.collection('settings').doc('main'), data: JSON.parse(sJson), key: sKey, json: sJson });
+        for (const col of COLLECTIONS) {
+          for (const rec of state[col]) {
+            if (!rec || rec.id === undefined || rec.id === null || rec.id === '') continue;
+            const id = String(rec.id).replace(/\//g, '-');
+            const key = col + '/' + id;
+            const json = JSON.stringify(clean(rec));
+            wanted[key] = true;
+            if (cloudSnapshot[key] !== json) ops.push({ type: 'set', ref: fbDb.collection(col).doc(id), data: JSON.parse(json), key, json });
+          }
+        }
+        for (const key of Object.keys(cloudSnapshot)) {
+          if (!wanted[key]) { const [col, id] = key.split('/'); ops.push({ type: 'delete', ref: fbDb.collection(col).doc(id), key }); }
+        }
+        for (let i = 0; i < ops.length; i += 400) {
+          const chunk = ops.slice(i, i + 400);
+          const batch = fbDb.batch();
+          chunk.forEach(o => o.type === 'set' ? batch.set(o.ref, o.data) : batch.delete(o.ref));
+          await batch.commit();
+          chunk.forEach(o => { if (o.type === 'set') cloudSnapshot[o.key] = o.json; else delete cloudSnapshot[o.key]; });
+        }
+      } catch (e) {
+        console.error(e);
+        showToast('Cloud save failed: ' + (e.code || e.message));
+      } finally {
+        syncing = false;
+        if (syncAgain) { syncAgain = false; syncToCloud(); }
+      }
+    }
+
     function addActivity(type, text) {
       state.activities.unshift({ id: 'ACT-' + Date.now(), type, text, time: 'Just now' });
+      if (state.activities.length > 30) state.activities.length = 30;
       saveState();
     }
 
@@ -451,9 +554,11 @@
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
-    function logout() {
+    async function logout() {
+      if (CLOUD) { clearTimeout(syncTimer); await syncToCloud(); await fbAuth.signOut(); }
       document.getElementById('app-view').classList.add('hidden');
       document.getElementById('login-view').classList.remove('hidden');
+      if (CLOUD) { state = emptyState(); cloudSnapshot = {}; document.getElementById('login-password').value = ''; }
       showToast('Logged out securely');
     }
 
@@ -461,7 +566,7 @@
     function exportExcel() {
       try {
         const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.clients), 'Clients');
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.clients.map(({ photoDataUrl, ...rest }) => rest)), 'Clients');
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.applications), 'Applications');
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.payments), 'Payments');
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.services), 'Services');
@@ -481,7 +586,7 @@
         try {
           const wb = XLSX.read(e.target.result, { type: 'array' });
           const get = (name) => wb.Sheets[name] ? XLSX.utils.sheet_to_json(wb.Sheets[name]) : null;
-          if (get('Clients')?.length) state.clients = get('Clients');
+          if (get('Clients')?.length) { const old = {}; state.clients.forEach(c => old[c.id] = c.photoDataUrl || ''); state.clients = get('Clients').map(c => Object.assign(c, { photoDataUrl: old[c.id] || '' })); }
           if (get('Applications')?.length) state.applications = get('Applications');
           if (get('Payments')?.length) state.payments = get('Payments');
           if (get('Services')?.length) state.services = get('Services');
@@ -590,26 +695,128 @@
     }
 
     // 2. ALL CLIENTS
-    function renderClients(main, card) {
-      const list = state.clients.filter(c => {
-        const q = clientSearch.toLowerCase();
-        const matchQ = !q || c.fullName.toLowerCase().includes(q) || c.phone.includes(q) || c.id.toLowerCase().includes(q);
-        const matchP = clientPaymentFilter === 'All' || getClientFin(c.id).status === clientPaymentFilter;
-        return matchQ && matchP;
-      });
+    // --- CLIENT PHOTO HELPERS (passport photo is shrunk to ~300x400 JPEG, about 20-30 KB) ---
+    let newClientPhoto = '';
+    let clientView = 'cards';   // 'cards' (detailed with photo) or 'table'
+    let clientsCard = '';
 
+    function clientPhotoBox(c, cls) {
+      return c.photoDataUrl
+        ? `<img src="${c.photoDataUrl}" alt="${c.fullName}" class="${cls} object-cover border border-slate-300 shrink-0" />`
+        : `<div class="${cls} bg-slate-900 text-amber-400 flex items-center justify-center font-bold shrink-0">${initials(c.fullName)}</div>`;
+    }
+
+    function compressPhoto(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('read failed'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('not an image'));
+          img.onload = () => {
+            const W = 300, H = 400, target = W / H;
+            let sw = img.width, sh = img.height, sx = 0, sy = 0;
+            if (sw / sh > target) { const nw = sh * target; sx = (sw - nw) / 2; sw = nw; }
+            else { const nh = sw / target; sy = (sh - nh) * 0.2; sh = nh; } // keep the upper part (face)
+            const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+            const ctx = cv.getContext('2d');
+            ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+            ctx.drawImage(img, sx, sy, sw, sh, 0, 0, W, H);
+            resolve(cv.toDataURL('image/jpeg', 0.8));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function pickNewClientPhoto(input) {
+      const f = input.files?.[0]; if (!f) return;
+      try { newClientPhoto = await compressPhoto(f); } catch (err) { showToast('Could not read that photo'); input.value = ''; return; }
+      document.getElementById('new-photo-preview').innerHTML = `<img src="${newClientPhoto}" class="w-full h-full object-cover" />`;
+      document.getElementById('new-photo-remove').classList.remove('hidden');
+      input.value = '';
+    }
+    function removeNewClientPhoto() {
+      newClientPhoto = '';
+      document.getElementById('new-photo-preview').innerHTML = 'Passport<br>Photo';
+      document.getElementById('new-photo-remove').classList.add('hidden');
+    }
+    async function updateClientPhoto(id, input) {
+      const f = input.files?.[0]; if (!f) return;
+      const c = state.clients.find(x => x.id === id); if (!c) return;
+      try { c.photoDataUrl = await compressPhoto(f); } catch (err) { showToast('Could not read that photo'); input.value = ''; return; }
+      saveState(); renderPage(); showToast('Photo updated');
+    }
+    function removeClientPhoto(id) {
+      const c = state.clients.find(x => x.id === id); if (!c) return;
+      c.photoDataUrl = ''; saveState(); renderPage(); showToast('Photo removed');
+    }
+    function nextId(prefix, list) {
+      const nums = list.map(x => parseInt(String(x.id).split('-').pop(), 10)).filter(n => !isNaN(n));
+      return prefix + String((nums.length ? Math.max(...nums) : 0) + 1).padStart(4, '0');
+    }
+
+    // 2. CLIENTS (detailed cards with photo, or compact table)
+    function renderClients(main, card) {
+      clientsCard = card;
+      const tabOn = 'bg-slate-900 text-white', tabOff = 'bg-transparent border border-slate-300';
       main.innerHTML = `
         <div class="p-4 rounded-xl shadow-sm ${card} flex flex-wrap gap-3 items-center justify-between">
-          <input type="text" value="${clientSearch}" oninput="clientSearch=this.value; renderClients(document.getElementById('main-content'), '${card}')" placeholder="Search by name, phone, or Client ID..." class="flex-1 min-w-[200px] px-3 py-2 text-xs rounded-lg border border-slate-300 bg-transparent" />
-          <select onchange="clientPaymentFilter=this.value; renderClients(document.getElementById('main-content'), '${card}')" class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900">
+          <input type="text" value="${clientSearch}" oninput="clientSearch=this.value; renderClientList()" placeholder="Search by name, phone, or Client ID..." class="flex-1 min-w-[200px] px-3 py-2 text-xs rounded-lg border border-slate-300 bg-transparent" />
+          <select onchange="clientPaymentFilter=this.value; renderClientList()" class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900">
             <option ${clientPaymentFilter === 'All' ? 'selected' : ''}>All</option>
             <option ${clientPaymentFilter === 'Paid in Full' ? 'selected' : ''}>Paid in Full</option>
             <option ${clientPaymentFilter === 'Partially Paid' ? 'selected' : ''}>Partially Paid</option>
             <option ${clientPaymentFilter === 'Unpaid' ? 'selected' : ''}>Unpaid</option>
           </select>
+          <div class="flex gap-1 text-xs font-semibold">
+            <button onclick="clientView='cards'; renderClients(document.getElementById('main-content'), clientsCard)" class="px-3 py-2 rounded-lg ${clientView === 'cards' ? tabOn : tabOff}">Details</button>
+            <button onclick="clientView='table'; renderClients(document.getElementById('main-content'), clientsCard)" class="px-3 py-2 rounded-lg ${clientView === 'table' ? tabOn : tabOff}">Table</button>
+          </div>
         </div>
+        <p id="clients-count" class="text-[11px] opacity-60"></p>
+        <div id="clients-list"></div>`;
+      renderClientList();
+    }
 
-        <div class="rounded-xl shadow-sm overflow-hidden ${card}">
+    function renderClientList() {
+      const card = clientsCard;
+      const q = clientSearch.toLowerCase();
+      const list = state.clients.filter(c => {
+        const matchQ = !q || (c.fullName || '').toLowerCase().includes(q) || String(c.phone || '').includes(q) || String(c.id).toLowerCase().includes(q);
+        const matchP = clientPaymentFilter === 'All' || getClientFin(c.id).status === clientPaymentFilter;
+        return matchQ && matchP;
+      });
+      document.getElementById('clients-count').textContent = `Showing ${list.length} of ${state.clients.length} clients`;
+      const box = document.getElementById('clients-list');
+
+      if (clientView === 'cards') {
+        box.innerHTML = `<div class="grid grid-cols-1 xl:grid-cols-2 gap-4">${list.map(c => {
+          const f = getClientFin(c.id);
+          return `<div class="p-4 rounded-xl shadow-sm ${card} flex gap-4">
+            <button onclick="navigate('client-profile', '${c.id}')">${clientPhotoBox(c, 'w-24 h-32 rounded-lg text-2xl')}</button>
+            <div class="flex-1 min-w-0 text-xs space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <button onclick="navigate('client-profile', '${c.id}')" class="text-sm font-bold hover:underline text-left">${c.fullName}</button>
+                ${badgeHtml(f.status)}
+              </div>
+              <p class="font-mono text-[10px] opacity-60">${c.id} • Registered ${c.registrationDate || '—'}</p>
+              <p><strong>S/O:</strong> ${c.fatherName || '—'} • ${c.age || '—'} yrs • ${c.profession || '—'}</p>
+              <p><strong>Phone:</strong> ${c.phone} ${c.email ? ' • <strong>Email:</strong> ' + c.email : ''}</p>
+              <p class="break-words"><strong>Address:</strong> ${c.address || '—'}</p>
+              <p><strong>Service:</strong> ${f.primaryService}${f.appCount > 1 ? ' (+' + (f.appCount - 1) + ' more)' : ''}</p>
+              <p><strong>Fees:</strong> ${fmt(f.totalFees)} • <strong class="text-emerald-600">Paid:</strong> ${fmt(f.totalPaid)} • <strong class="text-rose-600">Balance:</strong> ${fmt(f.balance)}</p>
+              <div class="flex items-center gap-1.5 pt-1">
+                <button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Full Profile</button>
+                <a href="tel:${c.phone}" class="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white" title="Call"><i data-lucide="phone" class="w-3.5 h-3.5"></i></a>
+                <button onclick="openWhatsApp('${c.phone}', '${c.fullName}')" class="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white" title="WhatsApp"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>
+              </div>
+            </div>
+          </div>`;
+        }).join('') || `<div class="col-span-full p-8 text-center opacity-60">No clients found.</div>`}</div>`;
+      } else {
+        box.innerHTML = `<div class="rounded-xl shadow-sm overflow-hidden ${card}">
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs border-collapse">
               <thead>
@@ -623,7 +830,7 @@
                 ${list.map(c => {
                   const f = getClientFin(c.id);
                   return `<tr class="hover:bg-slate-500/5">
-                    <td class="p-3.5 font-bold"><button onclick="navigate('client-profile', '${c.id}')" class="hover:underline text-left">${c.fullName}</button></td>
+                    <td class="p-3.5 font-bold"><button onclick="navigate('client-profile', '${c.id}')" class="hover:underline text-left flex items-center gap-2">${clientPhotoBox(c, 'w-8 h-10 rounded text-[10px]')}${c.fullName}</button></td>
                     <td class="p-3.5 font-mono text-[11px]">${c.id}</td>
                     <td class="p-3.5">${c.phone}</td>
                     <td class="p-3.5 max-w-[180px] truncate">${f.primaryService}</td>
@@ -643,6 +850,7 @@
             </table>
           </div>
         </div>`;
+      }
       lucide.createIcons();
     }
 
@@ -671,11 +879,15 @@
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <div class="lg:col-span-2 p-5 rounded-xl shadow-sm ${card}">
             <div class="flex items-center gap-4 pb-4 border-b border-slate-200/50">
-              <div class="w-16 h-16 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center text-xl font-bold">${initials(c.fullName)}</div>
+              ${clientPhotoBox(c, 'w-24 h-32 rounded-lg text-2xl')}
               <div>
                 <h2 class="text-xl font-bold">${c.fullName} <span class="text-xs font-mono opacity-60">(${c.id})</span></h2>
                 <p class="text-xs opacity-70">S/O ${c.fatherName} • ${c.age} yrs • ${c.profession}</p>
                 <div class="mt-1">${badgeHtml(f.status)}</div>
+                <div class="mt-2 flex flex-wrap gap-1.5 no-print">
+                  <label class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 text-white cursor-pointer">${c.photoDataUrl ? 'Change Photo' : 'Add Photo'}<input type="file" accept="image/*" class="hidden" onchange="updateClientPhoto('${c.id}', this)" /></label>
+                  ${c.photoDataUrl ? `<button onclick="removeClientPhoto('${c.id}')" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rose-100 text-rose-600">Remove Photo</button>` : ''}
+                </div>
               </div>
             </div>
             <div class="grid sm:grid-cols-2 gap-2 pt-4 text-xs">
@@ -738,10 +950,23 @@
 
     // 3. ADD NEW CLIENT
     function renderAddClient(main, card) {
+      newClientPhoto = '';
       main.innerHTML = `
         <form onsubmit="saveNewClient(event)" class="space-y-5 text-xs">
           <div class="p-5 rounded-xl shadow-sm ${card}">
             <h2 class="text-sm font-bold mb-4">1. Personal Information</h2>
+            <div class="flex items-center gap-4 mb-5 pb-5 border-b border-slate-200/50">
+              <div id="new-photo-preview" class="w-24 h-32 rounded-lg border-2 border-dashed border-slate-300 flex items-center justify-center text-center text-[10px] opacity-70 overflow-hidden shrink-0">Passport<br>Photo</div>
+              <div class="space-y-2">
+                <p class="font-semibold">Passport Size Photo (optional)</p>
+                <div class="flex flex-wrap gap-2">
+                  <label class="px-3 py-2 rounded-lg bg-slate-900 text-white cursor-pointer font-semibold">Choose Photo<input type="file" accept="image/*" class="hidden" onchange="pickNewClientPhoto(this)" /></label>
+                  <label class="px-3 py-2 rounded-lg bg-blue-600 text-white cursor-pointer font-semibold">Take Photo<input type="file" accept="image/*" capture="user" class="hidden" onchange="pickNewClientPhoto(this)" /></label>
+                  <button type="button" id="new-photo-remove" onclick="removeNewClientPhoto()" class="hidden px-3 py-2 rounded-lg bg-rose-100 text-rose-600 font-semibold">Remove</button>
+                </div>
+                <p class="text-[10px] opacity-60">Photo is auto-resized to about 25 KB so it fits the free database.</p>
+              </div>
+            </div>
             <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
               <div><label class="block font-semibold mb-1">Full Name *</label><input name="fullName" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent" /></div>
               <div><label class="block font-semibold mb-1">Father's Name *</label><input name="fatherName" required class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent" /></div>
@@ -774,11 +999,11 @@
     function saveNewClient(e) {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const cId = 'CL-2026-' + String(state.clients.length + 1).padStart(4, '0');
-      const aId = 'APP-2026-' + String(state.applications.length + 1).padStart(4, '0');
+      const cId = nextId('CL-2026-', state.clients);
+      const aId = nextId('APP-2026-', state.applications);
       const srv = state.services.find(s => s.id === fd.get('serviceId'));
       const fullName = fd.get('fullName');
-      state.clients.unshift({ id: cId, fullName, fatherName: fd.get('fatherName'), age: Number(fd.get('age') || 0), phone: fd.get('phone'), email: fd.get('email'), address: fd.get('address'), profession: fd.get('profession'), registrationDate: today() });
+      state.clients.unshift({ id: cId, fullName, fatherName: fd.get('fatherName'), age: Number(fd.get('age') || 0), phone: fd.get('phone'), email: fd.get('email'), address: fd.get('address'), profession: fd.get('profession'), registrationDate: today(), photoDataUrl: newClientPhoto || '' });
       state.applications.unshift({ id: aId, clientId: cId, serviceId: fd.get('serviceId'), serviceName: srv?.serviceName || 'Legal Service', applicationDate: today(), department: fd.get('department'), status: 'Application Submitted', totalFees: Number(fd.get('totalFees') || 0), expectedDate: '', completedDate: '', remarks: fd.get('remarks') });
       const paid = Number(fd.get('amountPaid') || 0);
       if (paid > 0) state.payments.unshift({ id: 'TXN-' + Date.now().toString().slice(-6), clientId: cId, applicationId: aId, amount: paid, paymentMethod: fd.get('paymentMethod'), paymentDate: today(), notes: 'Initial payment' });
@@ -845,7 +1070,7 @@
     // 8. DOCUMENTS
     function renderDocuments(main, card) {
       main.innerHTML = `
-        <div class="flex justify-between items-center"><h2 class="text-sm font-bold">Client Documents & Affidavits (.docx / PDF)</h2><button onclick="openDocModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">Upload Document</button></div>
+        <div class="flex justify-between items-center"><h2 class="text-sm font-bold">Client Documents & Affidavits (.docx only)</h2><button onclick="openDocModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">Upload Document</button></div>
         <div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs">
           <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">File Name</th><th class="p-3.5">Client</th><th class="p-3.5">Type</th><th class="p-3.5">Size</th><th class="p-3.5 text-right">Actions</th></tr></thead>
           <tbody class="divide-y divide-slate-200/40">${state.documents.map(d => `
@@ -857,7 +1082,7 @@
     function renderEForms(main, card) {
       main.innerHTML = `
         <div class="flex flex-wrap justify-between items-center gap-3">
-          <div><h2 class="text-sm font-bold">Official E-Forms (Download & Print)</h2><p class="text-xs opacity-70">Ready-to-print application PDFs stored in your assets folder or uploaded manually.</p></div>
+          <div><h2 class="text-sm font-bold">Official E-Forms (Download & Print)</h2><p class="text-xs opacity-70">Ready-to-print application PDFs. Remove any form with the red bin, and upload it again when needed.</p></div>
           <label class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900 cursor-pointer flex items-center gap-1.5">
             <i data-lucide="upload" class="w-3.5 h-3.5"></i> Add Custom PDF Form
             <input type="file" accept=".pdf" class="hidden" onchange="uploadEForm(this)" />
@@ -865,6 +1090,7 @@
         </div>
         <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-4">${state.eforms.map(f => {
           const isCustom = !f.isDefault && f.id !== 'EF-1' && f.id !== 'EF-2';
+          const canRemove = true; // every form can be removed
           return `
           <div class="p-5 rounded-xl shadow-sm ${card} flex flex-col justify-between">
             <div>
@@ -885,7 +1111,7 @@
               <button type="button" onclick="printEForm('${f.id}')" class="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white">
                 <i data-lucide="printer" class="w-3.5 h-3.5"></i> Print
               </button>
-              ${isCustom ? `
+              ${canRemove ? `
                 <button type="button" onclick="deleteEForm('${f.id}')" title="Remove Form" class="p-2 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-600">
                   <i data-lucide="trash-2" class="w-4 h-4"></i>
                 </button>` : ''}
@@ -970,8 +1196,8 @@
 
           <!-- Firebase Setup Card -->
           <div class="p-5 rounded-xl shadow-sm ${card} text-xs">
-            <h2 class="text-sm font-bold mb-1">Firebase Console Setup (GitHub Pages Ready)</h2>
-            <p class="opacity-70">Open <code>index.html</code> in any text editor and paste your Firebase Web App credentials into the <code>const firebaseConfig = { ... }</code> object at the top of the <code>&lt;script&gt;</code> tag. Until then, all your records, logo, and wallpaper are saved automatically in your browser.</p>
+            <h2 class="text-sm font-bold mb-1">Database Status</h2>
+            <p class="opacity-70">${CLOUD ? 'Connected to Firebase. All records, logo and wallpaper are saved in your Firestore database and you must sign in to see them.' : 'Demo mode: data is saved only in this browser. Paste your Firebase config at the top of index.html to turn on the cloud database.'}</p>
           </div>
         </div>`;
     }
@@ -982,11 +1208,23 @@
       if (!file) return;
       const reader = new FileReader();
       reader.onload = () => {
-        state.settings[key] = reader.result;
-        saveState();
-        applyBranding();
-        renderPage();
-        showToast(key === 'logoDataUrl' ? 'Office logo updated!' : 'Login wallpaper updated!');
+        // Shrink the picture so it fits in the database (1 MB limit per record)
+        const img = new Image();
+        img.onload = () => {
+          const isLogo = key === 'logoDataUrl';
+          const maxW = isLogo ? 300 : 1280;
+          const scale = Math.min(1, maxW / img.width);
+          const cv = document.createElement('canvas');
+          cv.width = Math.round(img.width * scale); cv.height = Math.round(img.height * scale);
+          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+          state.settings[key] = isLogo ? cv.toDataURL('image/png') : cv.toDataURL('image/jpeg', 0.75);
+          saveState();
+          applyBranding();
+          renderPage();
+          showToast(isLogo ? 'Office logo updated!' : 'Login wallpaper updated!');
+        };
+        img.onerror = () => showToast('Could not read that image');
+        img.src = reader.result;
       };
       reader.readAsDataURL(file);
     }
@@ -1018,11 +1256,12 @@
     function downloadDoc(id) {
       const d = state.documents.find(x => x.id === id);
       if (d?.dataUrl) { const a = document.createElement('a'); a.href = d.dataUrl; a.download = d.fileName; a.click(); }
-      else showToast('Demo file — upload a real .docx or .pdf to download it.');
+      else showToast('Demo file — upload a real .docx to download it.');
     }
     function uploadEForm(input) {
       const file = input.files?.[0];
       if (!file) return;
+      if (CLOUD && file.size > MAX_DOC_BYTES) { showToast('PDF too big (max 700 KB). Compress it first.'); input.value = ''; return; }
       const reader = new FileReader();
       reader.onload = () => {
         state.eforms.push({
@@ -1120,7 +1359,7 @@
     function deleteEForm(id) {
       const form = state.eforms.find(x => x.id === id);
       if (!form) return;
-      if (confirm(`Remove the custom E-Form "${form.title}"?`)) {
+      if (confirm(`Remove the E-Form "${form.title}"? You can upload it again later.`)) {
         state.eforms = state.eforms.filter(x => x.id !== id);
         saveState();
         renderPage();
@@ -1153,8 +1392,7 @@
       showDynamicModal(`<form onsubmit="saveDoc(event)" class="space-y-3 text-xs">
         <h3 class="text-base font-bold">Upload Document / Affidavit (.docx)</h3>
         <div><label class="block font-semibold mb-1">Client</label><select name="clientId" class="w-full px-3 py-2 border rounded-lg">${state.clients.map(c => `<option value="${c.id}" ${c.id === clientId ? 'selected' : ''}>${c.fullName}</option>`).join('')}</select></div>
-        <div><label class="block font-semibold mb-1">File (.docx, .pdf, image)</label><input id="doc-file-input" type="file" accept=".docx,.doc,.pdf,.jpg,.jpeg,.png" required class="w-full px-2 py-1.5 border rounded-lg" /></div>
-        <div><label class="block font-semibold mb-1">Type</label><select name="docType" class="w-full px-3 py-2 border rounded-lg"><option>Affidavit (.docx)</option><option>Identity Proof</option><option>Land Document</option><option>Supporting Document</option></select></div>
+        <div><label class="block font-semibold mb-1">Word File (.docx only)</label><input id="doc-file-input" type="file" accept=".docx" required class="w-full px-2 py-1.5 border rounded-lg" /><p class="text-[10px] opacity-60 mt-1">Max 700 KB per file to stay within the free database.</p></div>
         <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal('dynamic-modal')" class="px-4 py-2 rounded-lg bg-slate-100">Cancel</button><button type="submit" class="px-4 py-2 rounded-lg bg-amber-500 font-semibold">Attach File</button></div>
       </form>`);
     }
@@ -1164,9 +1402,12 @@
       const file = document.getElementById('doc-file-input').files?.[0];
       if (!file) return;
       const client = state.clients.find(c => c.id === fd.get('clientId'));
+      if (!client) { showToast('Please add a client first'); return; }
+      if (!/\.docx$/i.test(file.name)) { showToast('Only .docx (Word) files are allowed'); return; }
+      if (CLOUD && file.size > MAX_DOC_BYTES) { showToast('File too big (max 700 KB). Compress it or use a smaller scan.'); return; }
       const reader = new FileReader();
       reader.onload = () => {
-        state.documents.unshift({ id: 'DOC-' + Date.now(), clientId: client.id, clientName: client.fullName, fileName: file.name, docType: fd.get('docType'), uploadDate: today(), fileSize: Math.round(file.size / 1024) + ' KB', dataUrl: reader.result });
+        state.documents.unshift({ id: 'DOC-' + Date.now(), clientId: client.id, clientName: client.fullName, fileName: file.name, docType: 'Affidavit (.docx)', uploadDate: today(), fileSize: Math.round(file.size / 1024) + ' KB', dataUrl: reader.result });
         saveState(); closeModal('dynamic-modal'); renderPage(); showToast('Attached: ' + file.name);
       };
       reader.readAsDataURL(file);
@@ -1210,15 +1451,73 @@
       </div>`);
     }
 
-    // --- INIT ---
-    document.getElementById('login-form').addEventListener('submit', (e) => {
-      e.preventDefault();
+    // --- INIT / LOGIN ---
+    function enterApp() {
       document.getElementById('login-view').classList.add('hidden');
       document.getElementById('app-view').classList.remove('hidden');
       applyBranding();
       navigate('dashboard');
-      showToast(`Welcome, ${state.settings.advocateName}`);
+    }
+
+    function authErrorText(e) {
+      const c = e && e.code || '';
+      if (c.includes('invalid-credential') || c.includes('wrong-password') || c.includes('user-not-found')) return 'Wrong email or password';
+      if (c.includes('too-many-requests')) return 'Too many attempts. Try again later';
+      if (c.includes('network')) return 'No internet connection';
+      if (c.includes('permission-denied')) return 'Database rules blocked access. Check Firestore Rules';
+      return 'Login failed: ' + (e.message || c);
+    }
+
+    async function sendResetLink() {
+      const email = document.getElementById('forgot-email').value.trim();
+      if (!CLOUD) { closeModal('forgot-modal'); showToast('Connect Firebase to enable password reset'); return; }
+      if (!email) { showToast('Enter your email first'); return; }
+      try { await fbAuth.sendPasswordResetEmail(email); closeModal('forgot-modal'); showToast('Password reset email sent!'); }
+      catch (e) { showToast(authErrorText(e)); }
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!CLOUD) { enterApp(); showToast('Welcome, ' + state.settings.advocateName); return; }
+      const email = document.getElementById('login-email').value.trim();
+      const pwd = document.getElementById('login-password').value;
+      const remember = document.getElementById('remember-me').checked;
+      const btn = e.target.querySelector('button[type=submit]');
+      btn.disabled = true; btn.textContent = 'Signing in...';
+      try {
+        await fbAuth.setPersistence(remember ? firebase.auth.Auth.Persistence.LOCAL : firebase.auth.Auth.Persistence.SESSION);
+        await fbAuth.signInWithEmailAndPassword(email, pwd);
+        // onAuthStateChanged below loads the data and opens the app
+      } catch (err) {
+        showToast(authErrorText(err));
+        btn.disabled = false; btn.textContent = 'Sign In / Enter Dashboard';
+      }
     });
+
+    if (CLOUD) {
+      // Real login: no demo email/password, and no pre-filled values
+      document.getElementById('login-email').value = '';
+      document.getElementById('login-password').value = '';
+      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in Firebase.';
+      document.getElementById('forgot-email').placeholder = 'your-email@example.com';
+      fbAuth.onAuthStateChanged(async (user) => {
+        const btn = document.querySelector('#login-form button[type=submit]');
+        if (!user) { btn.disabled = false; btn.textContent = 'Sign In / Enter Dashboard'; return; }
+        btn.disabled = true; btn.textContent = 'Loading your data...';
+        try {
+          await loadCloudState();
+          enterApp();
+          showToast('Welcome, ' + state.settings.advocateName);
+        } catch (err) {
+          console.error(err);
+          showToast(authErrorText(err));
+          await fbAuth.signOut();
+        }
+        btn.disabled = false; btn.textContent = 'Sign In / Enter Dashboard';
+      });
+      // Save pending changes if the tab is closed
+      window.addEventListener('beforeunload', () => { if (syncTimer) syncToCloud(); });
+    }
 
     applyBranding();
     lucide.createIcons();
