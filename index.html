@@ -249,7 +249,8 @@
         { id: 'SRV-5', serviceName: 'Land-Related Affidavit', description: 'Declaration for land mutation, partition, or NOC verification.', defaultFees: 1200, estimatedTime: '5-7 Days', category: 'Property', isActive: true },
         { id: 'SRV-6', serviceName: 'Caste Certificate Affidavit', description: 'Supporting affidavit for ST/SC/OBC certificate issuance.', defaultFees: 500, estimatedTime: '3-4 Days', category: 'Affidavit', isActive: true },
         { id: 'SRV-7', serviceName: 'Birth Certificate Affidavit', description: 'Delayed birth registration affidavit through Executive Magistrate.', defaultFees: 1000, estimatedTime: '7-10 Days', category: 'Certificate', isActive: true },
-        { id: 'SRV-8', serviceName: 'Marriage Affidavit', description: 'Joint marriage declaration affidavit for registration & passport.', defaultFees: 1500, estimatedTime: '2-3 Days', category: 'Family Law', isActive: true }
+        { id: 'SRV-8', serviceName: 'Marriage Affidavit', description: 'Joint marriage declaration affidavit for registration & passport.', defaultFees: 1500, estimatedTime: '2-3 Days', category: 'Family Law', isActive: true },
+        { id: 'SRV-9', serviceName: 'Land Holding Documents', description: 'Land holding certificate / patta & related land record documents.', defaultFees: 1000, estimatedTime: '7-10 Days', category: 'Land', isActive: true }
       ],
       clients: [
         { id: 'CL-2026-0001', fullName: 'Rahul Teron', fatherName: 'Biren Teron', age: 32, phone: '9854123401', email: 'rahul.teron@email.com', address: 'Ward No. 4, Dongkamukam, Karbi Anglong', profession: 'Teacher', registrationDate: '2026-01-12' },
@@ -675,10 +676,38 @@
           </div>
         </div>`;
 
+      // Monthly Client Registration & Revenue — calculated from real records (last 12 months)
+      const monthList = [];
+      const nowD = new Date();
+      for (let i = 11; i >= 0; i--) {
+        const d = new Date(nowD.getFullYear(), nowD.getMonth() - i, 1);
+        monthList.push({
+          key: d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'),
+          label: d.toLocaleString('en-IN', { month: 'short' }) + " '" + String(d.getFullYear()).slice(2)
+        });
+      }
+      const regData = monthList.map(m => state.clients.filter(c => String(c.registrationDate || '').startsWith(m.key)).length);
+      const revData = monthList.map(m => state.payments
+        .filter(p => String(p.paymentDate || '').startsWith(m.key))
+        .reduce((s, p) => s + Number(p.amount || 0), 0));
+
       chartInstances.push(new Chart(document.getElementById('chart-rev'), {
-        type: 'line',
-        data: { labels: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun'], datasets: [{ label: 'Revenue (₹)', data: [8500, 12000, 11200, 18500, 22400, totalPaid], borderColor: '#10b981', backgroundColor: 'rgba(16,185,129,0.15)', fill: true, tension: 0.3 }] },
-        options: { responsive: true, maintainAspectRatio: false }
+        data: {
+          labels: monthList.map(m => m.label),
+          datasets: [
+            { type: 'bar', label: 'New Clients', data: regData, backgroundColor: 'rgba(59,130,246,0.65)', borderRadius: 4, yAxisID: 'yClients', order: 2 },
+            { type: 'line', label: 'Revenue Received (₹)', data: revData, borderColor: '#10b981', backgroundColor: 'rgba(16,185,129,0.15)', fill: true, tension: 0.3, yAxisID: 'yRevenue', order: 1 }
+          ]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          scales: {
+            yRevenue: { position: 'left', beginAtZero: true, ticks: { callback: v => '₹' + Number(v).toLocaleString('en-IN') } },
+            yClients: { position: 'right', beginAtZero: true, ticks: { stepSize: 1, precision: 0 }, grid: { drawOnChartArea: false } }
+          },
+          plugins: { tooltip: { callbacks: { label: ctx => ctx.dataset.yAxisID === 'yRevenue' ? ' Revenue: ' + fmt(ctx.parsed.y) : ' New clients: ' + ctx.parsed.y } } }
+        }
       }));
 
       chartInstances.push(new Chart(document.getElementById('chart-work'), {
@@ -907,19 +936,54 @@
         </div>
 
         <div class="p-5 rounded-xl shadow-sm ${card}">
-          <h3 class="text-sm font-bold mb-3">Applications (${apps.length})</h3>
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h3 class="text-sm font-bold">Applications / Services (${apps.length})</h3>
+            <a href="#add-service-panel" onclick="document.getElementById('add-service-panel').scrollIntoView({behavior:'smooth'}); return false;" class="no-print px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">+ Add Service</a>
+          </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
-              <thead><tr class="border-b opacity-70"><th class="py-2">App ID</th><th>Service</th><th>Department</th><th>Fees</th><th>Status</th></tr></thead>
+              <thead><tr class="border-b opacity-70"><th class="py-2">App ID</th><th>Service</th><th>Department</th><th>Fees</th><th>Status</th><th class="no-print"></th></tr></thead>
               <tbody class="divide-y divide-slate-200/40">
                 ${apps.map(a => `<tr>
                   <td class="py-2 font-mono">${a.id}</td><td class="font-semibold">${a.serviceName}</td><td>${a.department}</td><td>${fmt(a.totalFees)}</td>
                   <td><select onchange="updateAppStatus('${a.id}', this.value)" class="px-2 py-1 border rounded text-[11px] bg-white text-slate-900">
                     ${APP_STATUSES.map(st => `<option ${a.status === st ? 'selected' : ''}>${st}</option>`).join('')}
                   </select></td>
-                </tr>`).join('')}
+                  <td class="no-print text-right"><button onclick="deleteApplication('${a.id}')" class="px-2 py-1 rounded bg-rose-100 text-rose-600 text-[11px]">Remove</button></td>
+                </tr>`).join('') || '<tr><td colspan="6" class="py-3 opacity-60">No services yet. Add one below.</td></tr>'}
               </tbody>
             </table>
+          </div>
+
+          <!-- ADD SERVICE PANEL (multiple services at once) -->
+          <div id="add-service-panel" class="mt-5 pt-5 border-t border-slate-200/60 no-print">
+            <h4 class="text-sm font-bold">+ Add Service for ${c.fullName}</h4>
+            <p class="text-[11px] opacity-70 mb-3">Tick one or more services (e.g. PRC / Domicile and Land Holding documents). Each one becomes a separate application, and you can adjust its fee.</p>
+            <form onsubmit="saveClientServices(event, '${c.id}')" oninput="updateSvcTotal(this)" onchange="updateSvcTotal(this)" class="space-y-3 text-xs">
+              <div class="grid sm:grid-cols-2 gap-2">
+                ${state.services.filter(s => s.isActive).map(s => `
+                  <label class="flex items-center gap-2 p-2.5 rounded-lg border border-slate-300/60 cursor-pointer hover:border-amber-500">
+                    <input type="checkbox" name="svc" value="${s.id}" class="shrink-0" />
+                    <span class="flex-1 font-semibold leading-tight">${s.serviceName}</span>
+                    <span class="opacity-60">₹</span>
+                    <input type="number" min="0" name="fee-${s.id}" value="${s.defaultFees}" class="w-20 px-2 py-1 border border-slate-300 rounded bg-white text-slate-900" />
+                  </label>`).join('')}
+                <div class="sm:col-span-2 grid grid-cols-[1fr_auto] gap-2 p-2.5 rounded-lg border border-dashed border-slate-300">
+                  <input name="customName" placeholder="Other service (e.g. Land Holding Documents) — optional" class="px-2 py-1.5 border border-slate-300 rounded bg-white text-slate-900" />
+                  <div class="flex items-center gap-1"><span class="opacity-60">₹</span><input name="customFee" type="number" min="0" placeholder="Fee" class="w-20 px-2 py-1.5 border border-slate-300 rounded bg-white text-slate-900" /></div>
+                </div>
+              </div>
+              <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div><label class="block font-semibold mb-1">Department</label><input name="department" value="DC Office, Diphu" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
+                <div><label class="block font-semibold mb-1">Amount Paid Now (₹)</label><input name="amountPaid" type="number" min="0" value="0" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
+                <div><label class="block font-semibold mb-1">Payment Method</label><select name="paymentMethod" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"><option>UPI</option><option>Cash</option><option>Bank Transfer</option></select></div>
+                <div><label class="block font-semibold mb-1">Remarks</label><input name="remarks" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="font-semibold">Selected: <span id="svc-count">0</span> service(s) • Total fees: <span id="svc-total" class="text-amber-600">₹0</span></p>
+                <button type="submit" class="px-5 py-2.5 rounded-lg text-sm font-semibold bg-amber-500 hover:bg-amber-400 text-slate-900">Add Selected Services</button>
+              </div>
+            </form>
           </div>
         </div>
 
@@ -1251,6 +1315,61 @@
       state.documents = state.documents.filter(d => d.clientId !== id);
       saveState(); showToast('Client deleted'); navigate('clients');
     }
+    function updateSvcTotal(form) {
+      const fd = new FormData(form);
+      let total = 0, count = 0;
+      fd.getAll('svc').forEach(id => { total += Number(fd.get('fee-' + id) || 0); count++; });
+      if ((fd.get('customName') || '').trim()) { total += Number(fd.get('customFee') || 0); count++; }
+      const cEl = document.getElementById('svc-count'), tEl = document.getElementById('svc-total');
+      if (cEl) cEl.textContent = count;
+      if (tEl) tEl.textContent = fmt(total);
+    }
+
+    function saveClientServices(e, clientId) {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const client = state.clients.find(c => c.id === clientId);
+      if (!client) return;
+      const items = fd.getAll('svc').map(id => {
+        const s = state.services.find(x => x.id === id);
+        return { serviceId: id, serviceName: s?.serviceName || 'Legal Service', fees: Number(fd.get('fee-' + id) || 0) };
+      });
+      const customName = (fd.get('customName') || '').trim();
+      if (customName) items.push({ serviceId: 'CUSTOM', serviceName: customName, fees: Number(fd.get('customFee') || 0) });
+      if (!items.length) { showToast('Please select at least one service'); return; }
+
+      const created = [];
+      items.forEach(it => {
+        const app = { id: nextId('APP-2026-', state.applications), clientId, serviceId: it.serviceId, serviceName: it.serviceName, applicationDate: today(), department: fd.get('department') || '', status: 'Application Submitted', totalFees: it.fees, expectedDate: '', completedDate: '', remarks: fd.get('remarks') || '' };
+        state.applications.unshift(app);
+        created.push(app);
+      });
+
+      // Spread the advance payment across the new services in order (one receipt per service)
+      let remaining = Number(fd.get('amountPaid') || 0);
+      created.forEach((app, i) => {
+        if (remaining <= 0) return;
+        const isLast = i === created.length - 1;
+        const amt = isLast ? remaining : Math.min(remaining, app.totalFees);
+        if (amt <= 0) return;
+        state.payments.unshift({ id: 'TXN-' + String(Date.now() + i).slice(-6), clientId, applicationId: app.id, amount: amt, paymentMethod: fd.get('paymentMethod'), paymentDate: today(), notes: 'Advance for ' + app.serviceName });
+        remaining -= amt;
+      });
+
+      addActivity('application', `${created.length} service(s) added for ${client.fullName}: ${created.map(a => a.serviceName).join(', ')}`);
+      saveState();
+      renderPage();
+      showToast(`${created.length} service(s) added!`);
+    }
+
+    function deleteApplication(id) {
+      const app = state.applications.find(a => a.id === id);
+      if (!app) return;
+      if (!confirm(`Remove "${app.serviceName}" (${id})? Payments already recorded for this client stay in their payment history.`)) return;
+      state.applications = state.applications.filter(a => a.id !== id);
+      saveState(); renderPage(); showToast('Service removed');
+    }
+
     function deleteService(id) { state.services = state.services.filter(s => s.id !== id); saveState(); renderPage(); showToast('Service deleted'); }
     function deleteDoc(id) { state.documents = state.documents.filter(d => d.id !== id); saveState(); renderPage(); showToast('Document deleted'); }
     function downloadDoc(id) {
