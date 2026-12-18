@@ -1617,7 +1617,7 @@
       // Real login: no demo email/password, and no pre-filled values
       document.getElementById('login-email').value = '';
       document.getElementById('login-password').value = '';
-      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in Firebase.';
+      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in cloud.';
       document.getElementById('forgot-email').placeholder = 'your-email@example.com';
       fbAuth.onAuthStateChanged(async (user) => {
         const btn = document.querySelector('#login-form button[type=submit]');
