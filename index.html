@@ -211,6 +211,36 @@
       fbDb = firebase.firestore();
     }
 
+    // --- PUBLIC BRANDING (logo, wallpaper, login texts) ---
+    // Stored in its own Firestore document "public/branding" so the LOGIN screen can
+    // load it BEFORE sign-in. A copy is also cached in this browser for instant display.
+    const BRANDING_FIELDS = ['logoDataUrl', 'wallpaperDataUrl', 'advocateName', 'officeName', 'loginHeading', 'loginWelcome', 'designation', 'theme'];
+    const BRAND_CACHE_KEY = 'advocate_lcms_brand_v1';
+    function pickBranding(o) {
+      const out = {};
+      BRANDING_FIELDS.forEach(k => { out[k] = (o && o[k] !== undefined && o[k] !== null) ? o[k] : ''; });
+      return out;
+    }
+    function cacheBranding() {
+      try { localStorage.setItem(BRAND_CACHE_KEY, JSON.stringify(pickBranding(state.settings))); } catch (e) { /* cache is optional */ }
+    }
+    function overlayBranding(data) {
+      BRANDING_FIELDS.forEach(k => { if (data && data[k]) state.settings[k] = data[k]; });
+    }
+    async function loadPublicBranding() {
+      // 1) instant: copy saved in this browser
+      try {
+        const raw = localStorage.getItem(BRAND_CACHE_KEY);
+        if (raw) { overlayBranding(JSON.parse(raw)); applyBranding(); }
+      } catch (e) { /* ignore */ }
+      // 2) latest: from Firestore (works before login once the public rule is added)
+      if (!CLOUD) return;
+      try {
+        const d = await fbDb.collection('public').doc('branding').get();
+        if (d.exists) { overlayBranding(d.data()); applyBranding(); cacheBranding(); }
+      } catch (e) { console.warn('Public branding not readable yet (add the Firestore rule):', e.code || e.message); }
+    }
+
     // --- THEMES ---
     const THEMES = {
       royalNavy: { name: 'Royal Navy', desc: 'Navy blue, white & gold', sidebar: 'bg-slate-900 text-slate-100', page: 'bg-slate-50 text-slate-900', card: 'bg-white border border-slate-200', header: 'bg-white border-b border-slate-200', swatch: ['#0f172a', '#f59e0b', '#ffffff'] },
@@ -323,6 +353,7 @@
 
     function saveState() {
       if (CLOUD) {
+        cacheBranding();
         clearTimeout(syncTimer);
         syncTimer = setTimeout(syncToCloud, 600); // small delay groups quick changes
         return;
@@ -345,6 +376,14 @@
         s.settings = Object.assign({}, DEFAULT_STATE.settings, settingsDoc.data());
         setSnap['settings/main'] = JSON.stringify(clean(s.settings));
       }
+      // Public branding doc is the source of truth for logo / wallpaper (falls back to old settings/main copy)
+      try {
+        const bDoc = await fbDb.collection('public').doc('branding').get();
+        if (bDoc.exists) {
+          overlayBranding(bDoc.data());
+          setSnap['public/branding'] = JSON.stringify(pickBranding(Object.assign({}, bDoc.data())));
+        }
+      } catch (e) { console.warn('Could not read public/branding', e); }
       for (const col of COLLECTIONS) {
         const snap = await fbDb.collection(col).get();
         const arr = [];
@@ -357,6 +396,7 @@
       s.documents.sort((a, b) => String(b.uploadDate).localeCompare(String(a.uploadDate)));
       state = s;
       cloudSnapshot = setSnap;
+      cacheBranding();
       if (firstRun) await syncToCloud(); // creates settings + default services in the cloud
     }
 
@@ -371,6 +411,10 @@
         const sJson = JSON.stringify(clean(state.settings));
         wanted[sKey] = true;
         if (cloudSnapshot[sKey] !== sJson) ops.push({ type: 'set', ref: fbDb.collection('settings').doc('main'), data: JSON.parse(sJson), key: sKey, json: sJson });
+        const bKey = 'public/branding';
+        const bJson = JSON.stringify(pickBranding(state.settings));
+        wanted[bKey] = true;
+        if (cloudSnapshot[bKey] !== bJson) ops.push({ type: 'set', ref: fbDb.collection('public').doc('branding'), data: JSON.parse(bJson), key: bKey, json: bJson });
         for (const col of COLLECTIONS) {
           for (const rec of state[col]) {
             if (!rec || rec.id === undefined || rec.id === null || rec.id === '') continue;
@@ -559,7 +603,7 @@
       if (CLOUD) { clearTimeout(syncTimer); await syncToCloud(); await fbAuth.signOut(); }
       document.getElementById('app-view').classList.add('hidden');
       document.getElementById('login-view').classList.remove('hidden');
-      if (CLOUD) { state = emptyState(); cloudSnapshot = {}; document.getElementById('login-password').value = ''; }
+      if (CLOUD) { state = emptyState(); cloudSnapshot = {}; document.getElementById('login-password').value = ''; await loadPublicBranding(); }
       showToast('Logged out securely');
     }
 
@@ -1261,7 +1305,7 @@
           <!-- Firebase Setup Card -->
           <div class="p-5 rounded-xl shadow-sm ${card} text-xs">
             <h2 class="text-sm font-bold mb-1">Database Status</h2>
-            <p class="opacity-70">${CLOUD ? 'Connected to Firebase. All records, logo and wallpaper are saved in your Firestore database and you must sign in to see them.' : 'Demo mode: data is saved only in this browser. Paste your Firebase config at the top of index.html to turn on the cloud database.'}</p>
+            <p class="opacity-70">${CLOUD ? 'Connected to Firebase. All records are private (sign-in required). Logo, wallpaper and login texts are saved in Firestore too and appear on the login screen automatically.' : 'Demo mode: data is saved only in this browser. Paste your Firebase config at the top of index.html to turn on the cloud database.'}</p>
           </div>
         </div>`;
     }
@@ -1276,12 +1320,18 @@
         const img = new Image();
         img.onload = () => {
           const isLogo = key === 'logoDataUrl';
-          const maxW = isLogo ? 300 : 1280;
-          const scale = Math.min(1, maxW / img.width);
-          const cv = document.createElement('canvas');
-          cv.width = Math.round(img.width * scale); cv.height = Math.round(img.height * scale);
-          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-          state.settings[key] = isLogo ? cv.toDataURL('image/png') : cv.toDataURL('image/jpeg', 0.75);
+          const maxChars = isLogo ? 250000 : 450000;   // keeps logo + wallpaper well under 1 MB together
+          let maxW = isLogo ? 300 : 1280, quality = 0.75, out = '';
+          for (let i = 0; i < 8; i++) {
+            const scale = Math.min(1, maxW / img.width);
+            const cv = document.createElement('canvas');
+            cv.width = Math.round(img.width * scale); cv.height = Math.round(img.height * scale);
+            cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+            out = isLogo ? cv.toDataURL('image/png') : cv.toDataURL('image/jpeg', quality);
+            if (out.length <= maxChars) break;
+            if (isLogo) maxW = Math.round(maxW * 0.75); else { quality = Math.max(0.4, quality - 0.1); maxW = Math.round(maxW * 0.85); }
+          }
+          state.settings[key] = out;
           saveState();
           applyBranding();
           renderPage();
@@ -1617,7 +1667,7 @@
       // Real login: no demo email/password, and no pre-filled values
       document.getElementById('login-email').value = '';
       document.getElementById('login-password').value = '';
-      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in cloud.';
+      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in Firebase.';
       document.getElementById('forgot-email').placeholder = 'your-email@example.com';
       fbAuth.onAuthStateChanged(async (user) => {
         const btn = document.querySelector('#login-form button[type=submit]');
@@ -1639,6 +1689,7 @@
     }
 
     applyBranding();
+    loadPublicBranding();
     lucide.createIcons();
   </script>
 </body>
