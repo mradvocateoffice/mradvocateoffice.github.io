@@ -291,10 +291,10 @@
         { id: 'CL-2026-0005', fullName: 'Bikram Hanse', fatherName: 'Lakhiram Hanse', age: 36, phone: '9101234567', email: 'bikram.hanse@email.com', address: 'Dokmoka, NH-36, Karbi Anglong', profession: 'Govt. Employee', registrationDate: '2026-03-22' }
       ],
       applications: [
-        { id: 'APP-2026-0001', clientId: 'CL-2026-0001', serviceId: 'SRV-2', serviceName: 'Permanent Resident Certificate', applicationDate: '2026-01-12', department: 'DC Office, Diphu', status: 'Completed', totalFees: 1500, expectedDate: '2026-01-30', completedDate: '2026-01-28', remarks: 'Verified & delivered.' },
+        { id: 'APP-2026-0001', clientId: 'CL-2026-0001', serviceId: 'SRV-2', serviceName: 'Permanent Resident Certificate', applicationDate: '2026-01-12', department: 'DC Office, Hamren', status: 'Completed', totalFees: 1500, expectedDate: '2026-01-30', completedDate: '2026-01-28', remarks: 'Verified & delivered.' },
         { id: 'APP-2026-0002', clientId: 'CL-2026-0002', serviceId: 'SRV-5', serviceName: 'Land-Related Affidavit', applicationDate: '2026-02-05', department: 'Executive Magistrate Court', status: 'Under Verification', totalFees: 1200, expectedDate: '2026-05-25', completedDate: '', remarks: 'Awaiting CO report.' },
         { id: 'APP-2026-0003', clientId: 'CL-2026-0003', serviceId: 'SRV-4', serviceName: 'Name Correction Affidavit', applicationDate: '2026-02-19', department: 'Notary Public, Hamren', status: 'Documents Pending', totalFees: 800, expectedDate: '2026-05-28', completedDate: '', remarks: 'HSLC admit awaited.' },
-        { id: 'APP-2026-0004', clientId: 'CL-2026-0004', serviceId: 'SRV-1', serviceName: 'Affidavit for PRC/Domicile', applicationDate: '2026-03-08', department: 'DC Office, Diphu', status: 'Completed', totalFees: 500, expectedDate: '2026-03-11', completedDate: '2026-03-11', remarks: 'Completed.' },
+        { id: 'APP-2026-0004', clientId: 'CL-2026-0004', serviceId: 'SRV-1', serviceName: 'Affidavit for PRC/Domicile', applicationDate: '2026-03-08', department: 'DC Office, Hamren', status: 'Completed', totalFees: 500, expectedDate: '2026-03-11', completedDate: '2026-03-11', remarks: 'Completed.' },
         { id: 'APP-2026-0005', clientId: 'CL-2026-0005', serviceId: 'SRV-8', serviceName: 'Marriage Affidavit', applicationDate: '2026-03-22', department: 'Sub-Registrar Office', status: 'Ready for Collection', totalFees: 1500, expectedDate: '2026-03-26', completedDate: '', remarks: 'Client informed.' }
       ],
       payments: [
@@ -328,6 +328,12 @@
     const COLLECTIONS = ['clients', 'applications', 'payments', 'documents', 'services', 'eforms', 'activities'];
     const MAX_DOC_BYTES = 700 * 1024; // Firestore limit is 1 MB per record (base64 adds ~33%)
     let state = loadState();
+    function renameDepartment() {   // old name -> new name on saved applications; returns how many changed
+      let n = 0;
+      state.applications.forEach(a => { if (a.department === 'DC Office, Diphu') { a.department = 'DC Office, Hamren'; n++; } });
+      return n;
+    }
+    if (renameDepartment()) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ } }
     let currentPage = 'dashboard';
     let selectedClientId = null;
     let clientSearch = '';
@@ -546,8 +552,9 @@
       COLLECTIONS.forEach(col => { state[col].forEach(rec => { if (rec && rec.id !== undefined && rec.id !== '') cloudSnapshot[col + '/' + String(rec.id).replace(/\//g, '-')] = JSON.stringify(clean(rec)); }); });
 
       migrateHeavy();   // old photos / files inside records -> separate documents (one time)
+      const renamedDepts = renameDepartment();
       let cacheOk = true;
-      if (firstRun || Object.keys(blobDirty).length) cacheOk = await syncToCloud();
+      if (firstRun || renamedDepts || Object.keys(blobDirty).length) cacheOk = await syncToCloud();
       if (cacheOk) {
         await IDB.set('cache:' + uid, { v: 2, lastSync, savedAt: Date.now(), data: Object.fromEntries(INC_COLS.map(c => [c, state[c]])) });
       }
@@ -1348,12 +1355,12 @@
             <p class="font-mono text-[10px] opacity-60">${c.id} • ${c.phone || ''}</p>
             <p><strong>Service:</strong> ${f.primaryService}${f.appCount > 1 ? ' (+' + (f.appCount - 1) + ' more)' : ''}</p>
             <p><strong>Total Fees:</strong> ${fmt(f.totalFees)} • <strong class="text-emerald-600">Paid:</strong> ${fmt(f.totalPaid)} • <strong class="text-rose-600">Balance:</strong> ${fmt(f.balance)}</p>
-            <div class="flex items-center gap-1.5 pt-1"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600 text-white">Add Payment</button><button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Profile</button></div></div>`; },
+            <div class="flex items-center gap-1.5 pt-1"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600 text-white">Add Payment</button><button onclick="printLatestReceipt('${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-amber-500 text-slate-900">Print Receipt</button><button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Profile</button></div></div>`; },
         head: () => TH('Client') + TH('ID') + TH('Phone') + TH('Service') + TH('Total Fees') + TH('Paid') + TH('Balance') + TH('Status') + TH('Action', 'text-right'),
         row: (r) => { const c = r.c, f = r.f; return `<tr><td class="p-3.5 font-bold"><button onclick="navigate('client-profile', '${c.id}')" class="hover:underline text-left">${c.fullName}</button></td>
             <td class="p-3.5 font-mono text-[11px]">${c.id}</td><td class="p-3.5">${c.phone || ''}</td><td class="p-3.5 max-w-[160px] truncate">${f.primaryService}</td>
             <td class="p-3.5">${fmt(f.totalFees)}</td><td class="p-3.5 text-emerald-600">${fmt(f.totalPaid)}</td><td class="p-3.5 text-rose-600 font-bold">${fmt(f.balance)}</td>
-            <td class="p-3.5">${badgeHtml(f.status)}</td><td class="p-3.5 text-right"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px]">Add Payment</button></td></tr>`; }
+            <td class="p-3.5">${badgeHtml(f.status)}</td><td class="p-3.5 text-right whitespace-nowrap"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px]">Add Payment</button> <button onclick="printLatestReceipt('${c.id}')" class="px-2.5 py-1 rounded bg-slate-900 text-white text-[11px]">Print Receipt</button></td></tr>`; }
       },
 
       docs: {
@@ -1556,7 +1563,7 @@
               </div>
               <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <div><label class="block font-semibold mb-1">Applied Date</label><input name="appliedDate" type="date" required value="${today()}" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
-                <div><label class="block font-semibold mb-1">Department</label><input name="department" value="DC Office, Diphu" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
+                <div><label class="block font-semibold mb-1">Department</label><input name="department" value="DC Office, Hamren" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
                 <div><label class="block font-semibold mb-1">Amount Paid Now (₹)</label><input name="amountPaid" type="number" min="0" value="0" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
                 <div><label class="block font-semibold mb-1">Payment Method</label><select name="paymentMethod" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"><option>UPI</option><option>Cash</option><option>Bank Transfer</option></select></div>
                 <div><label class="block font-semibold mb-1">Remarks</label><input name="remarks" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
@@ -1633,7 +1640,7 @@
               </div>
               <div><label class="block font-semibold mb-1">Total Fees (₹)</label><input name="totalFees" type="number" value="${state.services[0]?.defaultFees || 500}" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent font-bold" /></div>
               <div><label class="block font-semibold mb-1">Amount Paid Now (₹)</label><input name="amountPaid" type="number" value="0" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent" /></div>
-              <div><label class="block font-semibold mb-1">Department</label><input name="department" value="DC Office, Diphu" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent" /></div>
+              <div><label class="block font-semibold mb-1">Department</label><input name="department" value="DC Office, Hamren" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent" /></div>
               <div><label class="block font-semibold mb-1">Payment Method</label><select name="paymentMethod" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"><option>UPI</option><option>Cash</option><option>Bank Transfer</option></select></div>
               <div class="sm:col-span-2"><label class="block font-semibold mb-1">Remarks</label><input name="remarks" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-transparent" /></div>
             </div>
@@ -2131,6 +2138,12 @@
       saveState(); closeModal('dynamic-modal'); renderPage(); showToast('Service added!');
     }
 
+    function printLatestReceipt(clientId) {   // receipt of the client's most recent payment
+      const list = state.payments.filter(p => p.clientId === clientId);
+      if (!list.length) { showToast('No payment recorded for this client yet.'); return; }
+      list.sort((a, b) => (String(b.paymentDate || '') + '|' + b.id).localeCompare(String(a.paymentDate || '') + '|' + a.id));
+      openReceiptModal(list[0].id);
+    }
     function openReceiptModal(paymentId) {
       const p = state.payments.find(x => x.id === paymentId);
       const c = state.clients.find(x => x.id === p.clientId);
@@ -2146,6 +2159,7 @@
         <div class="flex justify-between"><span>Receipt No:</span><strong class="font-mono">${p.id}</strong></div>
         <div class="flex justify-between"><span>Date:</span><span>${p.paymentDate}</span></div>
         <div class="flex justify-between"><span>Client:</span><strong>${c?.fullName}</strong></div>
+        ${state.applications.find(a => a.id === p.applicationId) ? `<div class="flex justify-between"><span>Service:</span><span class="text-right">${state.applications.find(a => a.id === p.applicationId).serviceName}</span></div>` : ''}
         <div class="flex justify-between"><span>Method:</span><span>${p.paymentMethod}</span></div>
         <div class="flex justify-between text-sm font-extrabold border-t pt-2"><span>Amount Paid:</span><span class="text-emerald-700">${fmt(p.amount)}</span></div>
         <div class="flex justify-between"><span>Balance Due:</span><strong class="text-rose-600">${fmt(f.balance)}</strong></div>
