@@ -396,7 +396,6 @@
     // ---- photos & files kept out of the main records ----
     const photoCache = {};     // clientId -> photo (filled on demand)
     const blobDirty = {};      // blob id -> data url to save (null = delete)
-    const photoLoading = {};
     const hasPhoto = (c) => !!(c.photoDataUrl || c.photoV);
     const photoSrc = (c) => c.photoDataUrl || photoCache[c.id] || '';
     function setClientPhoto(c, dataUrl) {
@@ -410,32 +409,43 @@
       if (CLOUD) { delete photoCache[c.id]; if (c.photoV) blobDirty['photo-' + c.id] = null; c.photoV = 0; }
       c.photoDataUrl = '';
     }
-    async function loadPhoto(id, v) {
-      if (photoCache[id]) return photoCache[id];
-      const key = 'photo:' + id + ':' + v;
-      if (!photoLoading[key]) {
-        photoLoading[key] = (async () => {
-          let d = await IDB.get(key);
-          if (!d && blobDirty['photo-' + id]) d = blobDirty['photo-' + id];
-          if (!d) {
-            try { const s = await fbDb.collection('blobs').doc('photo-' + id).get(); if (s.exists) { d = s.data().data; IDB.set(key, d); } } catch (e) { /* ignore */ }
-          }
-          if (d) photoCache[id] = d;
-          delete photoLoading[key];
-          return d || '';
-        })();
-      }
-      return photoLoading[key];
-    }
-    function hydratePhotos() {
-      if (!CLOUD) return;
+    let photoErrShown = false;
+    const photoImg = (src, cls, name) => `<img src="${src}" alt="${escAttr(name)}" class="${cls} object-cover border border-slate-300 shrink-0" />`;
+    function showPhotoInPage(id, src) {
       document.querySelectorAll('[data-photo]').forEach(el => {
-        if (el.dataset.busy) return;
-        el.dataset.busy = '1';
-        loadPhoto(el.dataset.photo, el.dataset.v).then(src => {
-          if (src && el.isConnected) el.outerHTML = `<img src="${src}" alt="${escAttr(el.dataset.name)}" class="${el.dataset.cls} object-cover border border-slate-300 shrink-0" />`;
-        });
+        if (el.dataset.photo === id && el.isConnected) el.outerHTML = photoImg(src, el.dataset.cls, el.dataset.name);
       });
+    }
+    // Loads the passport photos for everything visible on this page (max 10 per page) in ONE request.
+    async function hydratePhotos() {
+      if (!CLOUD) return;
+      const els = [...document.querySelectorAll('[data-photo]')].filter(el => !el.dataset.busy);
+      if (!els.length) return;
+      els.forEach(el => { el.dataset.busy = '1'; });
+      const want = {};                       // clientId -> version
+      els.forEach(el => { want[el.dataset.photo] = el.dataset.v; });
+      const missing = [];
+      for (const id of Object.keys(want)) {
+        let src = photoCache[id] || blobDirty['photo-' + id] || await IDB.get('photo:' + id + ':' + want[id]);
+        if (src) { photoCache[id] = src; showPhotoInPage(id, src); } else missing.push(id);
+      }
+      for (let i = 0; i < missing.length; i += 10) {
+        const ids = missing.slice(i, i + 10);
+        let found = {};
+        try {
+          const snap = await fbDb.collection('blobs').where(firebase.firestore.FieldPath.documentId(), 'in', ids.map(x => 'photo-' + x)).get();
+          snap.forEach(d => { found[d.id.slice(6)] = d.data().data; });
+        } catch (e) {
+          console.warn('Passport photo load failed', e);
+          if (!photoErrShown) { photoErrShown = true; showToast('Could not load passport photos: ' + (e.code || e.message)); }
+          continue;
+        }
+        ids.forEach(id => {
+          const src = found[id];
+          if (src) { photoCache[id] = src; IDB.set('photo:' + id + ':' + want[id], src); showPhotoInPage(id, src); }
+          else console.warn('No photo stored in the cloud for', id);
+        });
+      }
     }
     function migrateHeavy() {   // older records that still carry the photo / file inside them -> move to "blobs"
       if (!CLOUD) return;
