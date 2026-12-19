@@ -191,10 +191,6 @@
      * public. Your data is protected by (1) Firebase Login and (2) Firestore
      * Security Rules, so it is safe to keep this file on GitHub.
      *
-     * FIRESTORE RULES: besides your existing collections this version also uses
-     * "photos", "files" and "deleted". Give signed-in users read/write on them
-     * exactly like on "clients" (if you use one rule for all signed-in users, nothing to do).
-     *
      * While the values below still say "PASTE_...", the app runs in OFFLINE
      * DEMO mode (browser storage only, no cloud).
      * =========================================================================
@@ -231,6 +227,7 @@
     function overlayBranding(data) {
       BRANDING_FIELDS.forEach(k => { if (data && data[k]) state.settings[k] = data[k]; });
     }
+    let brandingPre = null;   // public/branding already fetched on the login screen
     async function loadPublicBranding() {
       // 1) instant: copy saved in this browser
       try {
@@ -241,7 +238,7 @@
       if (!CLOUD) return;
       try {
         const d = await fbDb.collection('public').doc('branding').get();
-        if (d.exists) { overlayBranding(d.data()); applyBranding(); cacheBranding(); }
+        if (d.exists) { brandingPre = d.data(); overlayBranding(d.data()); applyBranding(); cacheBranding(); }
       } catch (e) { console.warn('Public branding not readable yet (add the Firestore rule):', e.code || e.message); }
     }
 
@@ -371,308 +368,260 @@
 
     const clean = (o) => JSON.parse(JSON.stringify(o)); // removes undefined (Firestore rejects it)
 
-    // =====================================================================
-    // FAST LOADING (cloud mode)
-    //  1) A copy of your records is kept in this browser (IndexedDB). On login only
-    //     records that CHANGED since the last visit are read from Firestore.
-    //  2) Client photos and uploaded files are stored in their own documents
-    //     ("photos/{clientId}", "files/{documentId}") and are downloaded only when you
-    //     open that client / press Download. They are then kept on this device.
-    //  3) Deleted records leave a tiny marker in "deleted/" so other devices learn about it.
-    //  Firestore rules: allow signed-in users to read/write "photos", "files" and "deleted".
-    // =====================================================================
-    const CACHE_V = 2;
-    const SKEW_MS = 10 * 60 * 1000;          // safety margin for clock differences between devices
-    const LIST_PHOTOS_FROM_CLOUD = false;    // true = list pages also download photos (1 read per photo shown)
-    let useLocalCache = (function () { try { return localStorage.getItem('lcms_remember') !== '0'; } catch (e) { return true; } })();
-    let lastLoadStart = 0, persistTimer = null;
-    let pendingPhotos = {}, pendingFiles = {};   // heavy data waiting to upload (data URL, or null = delete)
-    let photoMem = {}, fileMem = {};             // small in-memory copies (id -> {v,url})
-    const inflight = {};
-    const sid = (id) => String(id).replace(/\//g, '-');
-    const hasPending = () => Object.keys(pendingPhotos).length > 0 || Object.keys(pendingFiles).length > 0;
-    function memSet(map, key, val, max = 60) { delete map[key]; map[key] = val; const k = Object.keys(map); if (k.length > max) delete map[k[0]]; }
+    // ====== CHEAP CLOUD SYNC (keeps the free plan usable for thousands of clients) ======
+    // 1) Records are cached in this browser (IndexedDB). After the first load, only records that
+    //    changed since last time are read (field "_u" = server time), plus a short list of deletions.
+    // 2) Client photos and uploaded files live in their own "blobs" documents and are loaded only when needed.
+    const INC_COLS = ['clients', 'applications', 'payments', 'documents', 'services', 'eforms'];   // read incrementally
+    const SERVER_TS = () => firebase.firestore.FieldValue.serverTimestamp();
+    const IDB = {
+      _db: null,
+      open() {
+        if (this._db) return Promise.resolve(this._db);
+        return new Promise((res, rej) => {
+          try {
+            const r = indexedDB.open('lcms-cache', 1);
+            r.onupgradeneeded = () => r.result.createObjectStore('kv');
+            r.onsuccess = () => { this._db = r.result; res(r.result); };
+            r.onerror = () => rej(r.error);
+          } catch (e) { rej(e); }
+        });
+      },
+      async get(k) { try { const db = await this.open(); return await new Promise(res => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); } catch (e) { return undefined; } },
+      async set(k, v) { try { const db = await this.open(); await new Promise(res => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = res; tx.onabort = res; }); } catch (e) { /* cache is optional */ } },
+      async del(k) { try { const db = await this.open(); await new Promise(res => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = res; tx.onerror = res; tx.onabort = res; }); } catch (e) { } },
+      async clear() { try { const db = await this.open(); await new Promise(res => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').clear(); tx.oncomplete = res; tx.onerror = res; tx.onabort = res; }); } catch (e) { } }
+    };
 
-    // --- tiny IndexedDB helper (every call fails safe: if it is unavailable the app simply loads everything) ---
-    let idbP = null;
-    function idb() {
-      if (!idbP) idbP = new Promise((res, rej) => {
-        try {
-          const r = indexedDB.open('lcms_cache_v1', 1);
-          r.onupgradeneeded = () => { const db = r.result; ['meta', 'photos', 'files'].forEach(n => { if (!db.objectStoreNames.contains(n)) db.createObjectStore(n); }); };
-          r.onsuccess = () => res(r.result);
-          r.onerror = () => rej(r.error);
-        } catch (e) { rej(e); }
-      });
-      return idbP;
+    // ---- photos & files kept out of the main records ----
+    const photoCache = {};     // clientId -> photo (filled on demand)
+    const blobDirty = {};      // blob id -> data url to save (null = delete)
+    const photoLoading = {};
+    const hasPhoto = (c) => !!(c.photoDataUrl || c.photoV);
+    const photoSrc = (c) => c.photoDataUrl || photoCache[c.id] || '';
+    function setClientPhoto(c, dataUrl) {
+      if (CLOUD) {
+        photoCache[c.id] = dataUrl; c.photoV = Date.now(); c.photoDataUrl = '';
+        blobDirty['photo-' + c.id] = dataUrl;
+        IDB.set('photo:' + c.id + ':' + c.photoV, dataUrl);
+      } else c.photoDataUrl = dataUrl;
     }
-    async function idbGet(store, key) {
-      try { const db = await idb(); return await new Promise((res, rej) => { const r = db.transaction(store).objectStore(store).get(key); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
-      catch (e) { return undefined; }
+    function clearClientPhoto(c) {
+      if (CLOUD) { delete photoCache[c.id]; if (c.photoV) blobDirty['photo-' + c.id] = null; c.photoV = 0; }
+      c.photoDataUrl = '';
     }
-    async function idbSet(store, key, val) {
-      try { const db = await idb(); await new Promise((res, rej) => { const t = db.transaction(store, 'readwrite'); t.objectStore(store).put(val, key); t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); }
-      catch (e) { /* cache is optional */ }
-    }
-    async function idbDel(store, key) {
-      try { const db = await idb(); await new Promise((res, rej) => { const t = db.transaction(store, 'readwrite'); t.objectStore(store).delete(key); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
-      catch (e) { /* ignore */ }
-    }
-    async function idbClearAll() {
-      try { const db = await idb(); await new Promise((res, rej) => { const t = db.transaction(['meta', 'photos', 'files'], 'readwrite'); ['meta', 'photos', 'files'].forEach(n => t.objectStore(n).clear()); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
-      catch (e) { /* ignore */ }
-    }
-
-    // --- photos & files: where the heavy data lives ---
-    const hasPhoto = (c) => !!(c && (c.photoDataUrl || c.hasPhoto));
-    function photoOf(c) {
-      if (!c) return '';
-      if (c.photoDataUrl) return c.photoDataUrl;
-      const id = sid(c.id);
-      if (pendingPhotos[id]) return pendingPhotos[id];
-      const m = photoMem[id];
-      return (m && m.v === (c.photoV || 0)) ? m.url : '';
-    }
-    function setPhotoData(c, url) {       // cloud mode: move a photo out of the client record
-      const id = sid(c.id), v = Date.now();
-      c.hasPhoto = true; c.photoV = v; c.photoDataUrl = '';
-      pendingPhotos[id] = url;
-      memSet(photoMem, id, { v, url });
-      if (useLocalCache) idbSet('photos', id, { v, data: url });
-    }
-    function attachPhoto(c, url) { if (!CLOUD) { c.photoDataUrl = url; return; } setPhotoData(c, url); }
-    function detachPhoto(c) {
-      if (!CLOUD) { c.photoDataUrl = ''; return; }
-      const id = sid(c.id);
-      c.hasPhoto = false; c.photoV = Date.now(); c.photoDataUrl = '';
-      pendingPhotos[id] = null; delete photoMem[id];
-      idbDel('photos', id);
-    }
-    // Moves any inline photo / file out of a record so records stay small (also migrates old data)
-    function normalizeHeavy(col, rec) {
-      if (col === 'clients' && rec.photoDataUrl) setPhotoData(rec, rec.photoDataUrl);
-      else if (col === 'documents' && rec.dataUrl) {
-        const id = sid(rec.id);
-        pendingFiles[id] = rec.dataUrl; memSet(fileMem, id, rec.dataUrl, 6);
-        if (useLocalCache) idbSet('files', id, { data: rec.dataUrl });
-        rec.hasFile = true; delete rec.dataUrl;
+    async function loadPhoto(id, v) {
+      if (photoCache[id]) return photoCache[id];
+      const key = 'photo:' + id + ':' + v;
+      if (!photoLoading[key]) {
+        photoLoading[key] = (async () => {
+          let d = await IDB.get(key);
+          if (!d && blobDirty['photo-' + id]) d = blobDirty['photo-' + id];
+          if (!d) {
+            try { const s = await fbDb.collection('blobs').doc('photo-' + id).get(); if (s.exists) { d = s.data().data; IDB.set(key, d); } } catch (e) { /* ignore */ }
+          }
+          if (d) photoCache[id] = d;
+          delete photoLoading[key];
+          return d || '';
+        })();
       }
+      return photoLoading[key];
     }
-    async function loadPhoto(c, allowNet) {
-      const id = sid(c.id), v = c.photoV || 0;
-      const have = photoOf(c); if (have) return have;
-      const key = 'p:' + id + ':' + v + ':' + (allowNet ? 1 : 0);
-      if (inflight[key]) return inflight[key];
-      return inflight[key] = (async () => {
-        try {
-          if (useLocalCache) { const loc = await idbGet('photos', id); if (loc && loc.v === v && loc.data) { memSet(photoMem, id, { v, url: loc.data }); return loc.data; } }
-          if (!allowNet || !CLOUD) return '';
-          const d = await fbDb.collection('photos').doc(id).get();   // 1 read, only when you open this client
-          const url = d.exists ? (d.data().data || '') : '';
-          if (url) { memSet(photoMem, id, { v, url }); if (useLocalCache) idbSet('photos', id, { v, data: url }); }
-          return url;
-        } finally { delete inflight[key]; }
-      })();
+    function hydratePhotos() {
+      if (!CLOUD) return;
+      document.querySelectorAll('[data-photo]').forEach(el => {
+        if (el.dataset.busy) return;
+        el.dataset.busy = '1';
+        loadPhoto(el.dataset.photo, el.dataset.v).then(src => {
+          if (src && el.isConnected) el.outerHTML = `<img src="${src}" alt="${escAttr(el.dataset.name)}" class="${el.dataset.cls} object-cover border border-slate-300 shrink-0" />`;
+        });
+      });
     }
-    async function loadFile(d) {
-      if (d.dataUrl) return d.dataUrl;
-      const id = sid(d.id);
-      if (pendingFiles[id]) return pendingFiles[id];
-      if (fileMem[id]) return fileMem[id];
-      if (useLocalCache) { const loc = await idbGet('files', id); if (loc && loc.data) { memSet(fileMem, id, loc.data, 6); return loc.data; } }
-      if (!CLOUD) return '';
-      const doc = await fbDb.collection('files').doc(id).get();       // 1 read, only when you press Download
-      const url = doc.exists ? (doc.data().data || '') : '';
-      if (url) { memSet(fileMem, id, url, 6); if (useLocalCache) idbSet('files', id, { data: url }); }
-      return url;
-    }
-    async function hydratePhotos(root, allowNet) {
-      if (!root) return;
-      const els = [...root.querySelectorAll('[data-photo-pending]')];
-      await Promise.all(els.map(async (el) => {
-        const c = state.clients.find(x => x.id === el.getAttribute('data-photo-pending'));
-        if (!c) return;
-        let url = '';
-        try { url = await loadPhoto(c, allowNet); } catch (e) { console.warn('Photo load failed', e); if (allowNet) showToast('Could not load photo: ' + (e.code || e.message)); }
-        if (!url || !el.isConnected) return;
-        const img = document.createElement('img');
-        img.src = url; img.alt = c.fullName;
-        img.className = (el.getAttribute('data-photo-cls') || '') + ' object-cover border border-slate-300 shrink-0';
-        el.replaceWith(img);
-      }));
+    function migrateHeavy() {   // older records that still carry the photo / file inside them -> move to "blobs"
+      if (!CLOUD) return;
+      state.clients.forEach(c => { if (c.photoDataUrl) setClientPhoto(c, c.photoDataUrl); });
+      state.documents.forEach(d => { if (d.dataUrl) { blobDirty['doc-' + d.id] = d.dataUrl; d.hasFile = true; delete d.dataUrl; } });
     }
 
-    function persistCache() {
-      if (!CLOUD || !useLocalCache || syncing || hasPending()) return;
-      clearTimeout(persistTimer);
-      persistTimer = setTimeout(() => {
-        if (!fbAuth.currentUser || syncing || hasPending()) return;
-        const snap = {};
-        for (const k of Object.keys(cloudSnapshot)) { if (COLLECTIONS.includes(k.slice(0, k.indexOf('/')))) snap[k] = cloudSnapshot[k]; }
-        idbSet('meta', 'main', { v: CACHE_V, uid: fbAuth.currentUser.uid, lastSync: lastLoadStart, snap });
-      }, 1500);
+    const tsMillis = (x) => (x && x.toMillis ? x.toMillis() : 0);
+    function sortState(s) {
+      const desc = (f) => (a, b) => { const x = f(a), y = f(b); return x < y ? 1 : x > y ? -1 : 0; };
+      s.clients.sort(desc(r => String(r.registrationDate || '') + '|' + r.id));
+      s.applications.sort(desc(r => String(r.applicationDate || '') + '|' + r.id));
+      s.payments.sort(desc(r => String(r.paymentDate || '') + '|' + r.id));
+      s.documents.sort(desc(r => String(r.uploadDate || '') + '|' + r.id));
+      s.activities.sort(desc(r => String(r.id)));
+    }
+    async function serverNowMs() {
+      try {
+        const ref = fbDb.collection('_meta').doc('ping');
+        await ref.set({ _u: SERVER_TS() });
+        const snap = await ref.get({ source: 'server' });
+        return tsMillis(snap.data() && snap.data()._u);
+      } catch (e) { return 0; }
+    }
+    async function resetLocalCache() {
+      await IDB.clear();
+      showToast('Local cache cleared. Reloading from the cloud...');
+      setTimeout(() => location.reload(), 600);
     }
 
     async function loadCloudState() {
-      const loadStart = Date.now();
       const uid = fbAuth.currentUser.uid;
       const s = emptyState();
       const setSnap = {};
-      pendingPhotos = {}; pendingFiles = {}; photoMem = {}; fileMem = {};
+      const sDoc = await fbDb.collection('settings').doc('main').get();
+      let firstRun = !sDoc.exists;
+      if (sDoc.exists) { s.settings = Object.assign({}, s.settings, sDoc.data()); setSnap['settings/main'] = JSON.stringify(clean(sDoc.data())); }
 
-      // settings + public branding: 2 small reads, always fresh
-      const settingsDoc = await fbDb.collection('settings').doc('main').get();
-      const firstRun = !settingsDoc.exists;
-      if (settingsDoc.exists) {
-        s.settings = Object.assign({}, DEFAULT_STATE.settings, settingsDoc.data());
-        setSnap['settings/main'] = JSON.stringify(clean(s.settings));
+      // public branding (logo / wallpaper): reuse what the login screen already fetched
+      let bData = brandingPre;
+      if (!bData) { try { const bDoc = await fbDb.collection('public').doc('branding').get(); if (bDoc.exists) bData = bDoc.data(); } catch (e) { console.warn('Could not read public/branding', e); } }
+      if (bData) {
+        BRANDING_FIELDS.forEach(k => { if (bData[k]) s.settings[k] = bData[k]; });
+        setSnap['public/branding'] = JSON.stringify(pickBranding(bData));
       }
-      try {
-        const bDoc = await fbDb.collection('public').doc('branding').get();
-        if (bDoc.exists) {
-          overlayBranding(bDoc.data());
-          setSnap['public/branding'] = JSON.stringify(pickBranding(Object.assign({}, bDoc.data())));
+
+      let cache = firstRun ? null : await IDB.get('cache:' + uid);
+      if (cache && (cache.v !== 2 || !cache.data)) cache = null;
+      let lastSync = 0;
+      const Timestamp = firebase.firestore.Timestamp;
+
+      if (cache) {
+        // ---- incremental: only what changed since last time ----
+        INC_COLS.forEach(c => { s[c] = cache.data[c] || []; });
+        lastSync = cache.lastSync || 0;
+        const since = Timestamp.fromMillis(Math.max(0, lastSync - 5000));
+        let maxU = lastSync;
+        const uSeen = {};
+        for (const col of INC_COLS) {
+          const snap = await fbDb.collection(col).where('_u', '>', since).get();
+          const idx = {}; s[col].forEach((r, i) => { idx[r.id] = i; });
+          snap.forEach(d => {
+            const data = Object.assign({}, d.data(), { id: d.id });
+            const u = tsMillis(data._u); delete data._u;
+            uSeen[col + '/' + d.id] = u; if (u > maxU) maxU = u;
+            if (idx[d.id] !== undefined) s[col][idx[d.id]] = data; else { idx[d.id] = s[col].length; s[col].push(data); }
+          });
         }
-      } catch (e) { console.warn('Could not read public/branding', e); }
-
-      // local copy from the last visit (if any)
-      let cache = null;
-      if (useLocalCache) {
-        cache = await idbGet('meta', 'main');
-        if (cache && (cache.v !== CACHE_V || cache.uid !== uid || !cache.snap)) { cache = null; await idbClearAll(); }
-      } else { await idbClearAll(); }
-
-      const maps = {}; COLLECTIONS.forEach(col => { maps[col] = new Map(); });
-      const fetchedTs = {};
-      const incremental = !!cache;
-      const since = incremental ? (cache.lastSync || 0) - SKEW_MS : 0;
-      if (incremental) {
-        for (const key of Object.keys(cache.snap)) {
-          const i = key.indexOf('/'), col = key.slice(0, i), id = key.slice(i + 1);
-          if (!maps[col]) continue;
-          try { maps[col].set(id, JSON.parse(cache.snap[key])); setSnap[key] = cache.snap[key]; } catch (e) { /* skip damaged entry */ }
+        const dels = await fbDb.collection('_deleted').where('_u', '>', since).get();
+        dels.forEach(d => {
+          const x = d.data(); const u = tsMillis(x._u); if (u > maxU) maxU = u;
+          if (!INC_COLS.includes(x.col)) return;
+          if ((uSeen[x.col + '/' + x.id] || 0) > u) return;   // record was re-created after it was deleted
+          s[x.col] = s[x.col].filter(r => String(r.id) !== String(x.id));
+        });
+        lastSync = maxU;
+      } else {
+        // ---- first time on this browser: read everything once ----
+        const pingMs = await serverNowMs();
+        let maxU = 0;
+        for (const col of INC_COLS) {
+          const snap = await fbDb.collection(col).get();
+          const arr = [];
+          snap.forEach(d => { const data = Object.assign({}, d.data(), { id: d.id }); const u = tsMillis(data._u); delete data._u; if (u > maxU) maxU = u; arr.push(data); });
+          if (arr.length || !firstRun) s[col] = arr;
+          else if (col === 'services' || col === 'eforms') s[col] = JSON.parse(JSON.stringify(DEFAULT_STATE[col]));
         }
+        lastSync = pingMs ? pingMs - 5000 : (maxU ? maxU - 60000 : 0);
       }
 
-      // read from Firestore: everything on the first visit, afterwards only what changed
-      const reads = COLLECTIONS.map(col => incremental ? fbDb.collection(col).where('updatedAt', '>', since).get() : fbDb.collection(col).get());
-      if (incremental) reads.push(fbDb.collection('deleted').where('updatedAt', '>', since).get());
-      const results = await Promise.all(reads);
-      COLLECTIONS.forEach((col, i) => {
-        results[i].forEach(d => {
-          const data = d.data();
-          const ts = Number(data.updatedAt) || 0; delete data.updatedAt;
-          const rec = Object.assign({}, data, { id: d.id });
-          const origJson = JSON.stringify(clean(rec));
-          normalizeHeavy(col, rec);              // old inline photos/files are moved out (one-time migration)
-          maps[col].set(d.id, rec);
-          setSnap[col + '/' + d.id] = origJson;  // if normalizeHeavy changed the record, the next sync rewrites it small
-          fetchedTs[col + '/' + d.id] = ts;
-        });
-      });
-      if (incremental) {
-        results[COLLECTIONS.length].forEach(d => {
-          const t = d.data(); const key = t.col + '/' + t.id;
-          if (!maps[t.col]) return;
-          if (fetchedTs[key] !== undefined && fetchedTs[key] > Number(t.updatedAt || 0)) return;  // re-created after deletion
-          maps[t.col].delete(t.id); delete setSnap[key];
-        });
-      }
+      // activities: tiny (max 30), always read fully
+      const aSnap = await fbDb.collection('activities').get();
+      s.activities = []; aSnap.forEach(d => s.activities.push(Object.assign({}, d.data(), { id: d.id })));
 
-      COLLECTIONS.forEach(col => {
-        const arr = [...maps[col].values()];
-        if (!firstRun || arr.length) s[col] = arr;
-        else if (col === 'services' || col === 'eforms') s[col] = JSON.parse(JSON.stringify(DEFAULT_STATE[col]));
-      });
-      // newest first for lists that use a timestamp-like id
-      s.activities.sort((a, b) => String(b.id).localeCompare(String(a.id)));
-      s.documents.sort((a, b) => String(b.uploadDate).localeCompare(String(a.uploadDate)));
+      sortState(s);
       state = s;
       cloudSnapshot = setSnap;
-      lastLoadStart = loadStart;
+      COLLECTIONS.forEach(col => { state[col].forEach(rec => { if (rec && rec.id !== undefined && rec.id !== '') cloudSnapshot[col + '/' + String(rec.id).replace(/\//g, '-')] = JSON.stringify(clean(rec)); }); });
+
+      migrateHeavy();   // old photos / files inside records -> separate documents (one time)
+      let cacheOk = true;
+      if (firstRun || Object.keys(blobDirty).length) cacheOk = await syncToCloud();
+      if (cacheOk) {
+        await IDB.set('cache:' + uid, { v: 2, lastSync, savedAt: Date.now(), data: Object.fromEntries(INC_COLS.map(c => [c, state[c]])) });
+      }
       cacheBranding();
-      if (firstRun) await syncToCloud();                  // creates settings + default services in the cloud
-      else if (hasPending()) syncToCloud();               // finish one-time photo/file migration in the background
-      persistCache();
+    }
+
+    async function commitOps(list) {   // batches limited by count AND size (Firestore max request ~10 MB)
+      let i = 0;
+      while (i < list.length) {
+        const batch = fbDb.batch(), chunk = [];
+        let size = 0;
+        while (i < list.length && chunk.length < 400 && (chunk.length === 0 || size + list[i].size < 2500000)) {
+          const o = list[i++]; chunk.push(o); size += o.size;
+          if (o.type === 'set') batch.set(o.ref, o.data); else batch.delete(o.ref);
+        }
+        await batch.commit();
+        chunk.forEach(o => o.done && o.done());
+      }
     }
 
     async function syncToCloud() {
-      if (!CLOUD || !fbAuth.currentUser) return;
-      if (syncing) { syncAgain = true; return; }
+      if (!CLOUD || !fbAuth.currentUser) return false;
+      if (syncing) { syncAgain = true; return true; }
       syncing = true;
-      let ok = false;
+      let ok = true;
       try {
-        const now = Date.now();
-        const ops = [];
+        const ops = [], blobOps = [];
         const wanted = {};
-        const sKey = 'settings/main';
-        const sJson = JSON.stringify(clean(state.settings));
+        const setOp = (key, ref, json, withStamp) => {
+          const data = JSON.parse(json);
+          if (withStamp) data._u = SERVER_TS();
+          ops.push({ type: 'set', ref, data, size: json.length + 100, done: () => { cloudSnapshot[key] = json; } });
+        };
+        const sKey = 'settings/main', sJson = JSON.stringify(clean(state.settings));
         wanted[sKey] = true;
-        if (cloudSnapshot[sKey] !== sJson) ops.push({ type: 'set', ref: fbDb.collection('settings').doc('main'), data: JSON.parse(sJson), key: sKey, json: sJson, size: sJson.length });
-        const bKey = 'public/branding';
-        const bJson = JSON.stringify(pickBranding(state.settings));
+        if (cloudSnapshot[sKey] !== sJson) setOp(sKey, fbDb.collection('settings').doc('main'), sJson, false);
+        const bKey = 'public/branding', bJson = JSON.stringify(pickBranding(state.settings));
         wanted[bKey] = true;
-        if (cloudSnapshot[bKey] !== bJson) ops.push({ type: 'set', ref: fbDb.collection('public').doc('branding'), data: JSON.parse(bJson), key: bKey, json: bJson, size: bJson.length });
+        if (cloudSnapshot[bKey] !== bJson) setOp(bKey, fbDb.collection('public').doc('branding'), bJson, false);
+
+        const liveIds = {};
         for (const col of COLLECTIONS) {
           for (const rec of state[col]) {
             if (!rec || rec.id === undefined || rec.id === null || rec.id === '') continue;
-            normalizeHeavy(col, rec);            // keep photos/files out of the record
-            const id = sid(rec.id);
+            const id = String(rec.id).replace(/\//g, '-');
             const key = col + '/' + id;
             const json = JSON.stringify(clean(rec));
-            wanted[key] = true;
-            if (cloudSnapshot[key] !== json) ops.push({ type: 'set', ref: fbDb.collection(col).doc(id), data: Object.assign(JSON.parse(json), { updatedAt: now }), key, json, size: json.length });
+            wanted[key] = true; liveIds[key] = true;
+            if (cloudSnapshot[key] !== json) setOp(key, fbDb.collection(col).doc(id), json, true);
           }
         }
-        // records that were deleted here: remove them, their photo/file, and leave a small marker for other devices
+
+        // photos / files waiting to be saved (skip ones whose record no longer exists)
+        for (const bid of Object.keys(blobDirty)) {
+          const val = blobDirty[bid];
+          const owner = bid.startsWith('photo-') ? 'clients/' + bid.slice(6) : 'documents/' + bid.slice(4);
+          if (val && !liveIds[owner]) { delete blobDirty[bid]; continue; }
+          const ref = fbDb.collection('blobs').doc(bid);
+          if (val) blobOps.push({ type: 'set', ref, data: { data: val, _u: SERVER_TS() }, size: val.length + 100, done: () => { if (blobDirty[bid] === val) delete blobDirty[bid]; } });
+          else blobOps.push({ type: 'delete', ref, size: 1, done: () => { if (blobDirty[bid] === null) delete blobDirty[bid]; } });
+        }
+
+        // deletions (+ a small "deleted" note so other devices drop the record, + remove its photo / file)
         for (const key of Object.keys(cloudSnapshot)) {
           if (wanted[key]) continue;
-          const i = key.indexOf('/'), col = key.slice(0, i), id = key.slice(i + 1);
-          ops.push({ type: 'delete', ref: fbDb.collection(col).doc(id), key, size: 100 });
-          if (col !== 'activities') ops.push({ type: 'set', ref: fbDb.collection('deleted').doc(col + '__' + id), data: { col, id, updatedAt: now }, size: 100 });
-          let old = {}; try { old = JSON.parse(cloudSnapshot[key]); } catch (e) { /* ignore */ }
-          if (col === 'clients' && (old.hasPhoto || old.photoDataUrl)) { ops.push({ type: 'delete', ref: fbDb.collection('photos').doc(id), size: 100 }); delete pendingPhotos[id]; idbDel('photos', id); }
-          if (col === 'documents' && (old.hasFile || old.dataUrl)) { ops.push({ type: 'delete', ref: fbDb.collection('files').doc(id), size: 100 }); delete pendingFiles[id]; idbDel('files', id); }
+          const [col, id] = key.split('/');
+          let old = {}; try { old = JSON.parse(cloudSnapshot[key]) || {}; } catch (e) { /* ignore */ }
+          ops.push({ type: 'delete', ref: fbDb.collection(col).doc(id), size: 1, done: () => { delete cloudSnapshot[key]; } });
+          if (INC_COLS.includes(col)) ops.push({ type: 'set', ref: fbDb.collection('_deleted').doc(), data: { col, id, _u: SERVER_TS() }, size: 120 });
+          const bid = col === 'clients' && old.photoV ? 'photo-' + id : (col === 'documents' && old.hasFile ? 'doc-' + id : '');
+          if (bid && !(bid in blobDirty)) blobOps.push({ type: 'delete', ref: fbDb.collection('blobs').doc(bid), size: 1 });
         }
-        // new / changed / removed photos and files
-        for (const [id, url] of Object.entries(pendingPhotos)) {
-          if (!wanted['clients/' + id]) { delete pendingPhotos[id]; continue; }
-          const ref = fbDb.collection('photos').doc(id);
-          if (url) ops.push({ type: 'set', ref, data: { data: url, updatedAt: now }, size: url.length, done: () => { if (pendingPhotos[id] === url) delete pendingPhotos[id]; } });
-          else ops.push({ type: 'delete', ref, size: 100, done: () => { if (pendingPhotos[id] === null) delete pendingPhotos[id]; } });
-        }
-        for (const [id, url] of Object.entries(pendingFiles)) {
-          if (!wanted['documents/' + id]) { delete pendingFiles[id]; continue; }
-          const ref = fbDb.collection('files').doc(id);
-          ops.push({ type: 'set', ref, data: { data: url, updatedAt: now }, size: url.length, done: () => { if (pendingFiles[id] === url) delete pendingFiles[id]; } });
-        }
-        // commit in safe-sized batches (max 400 writes and ~6 MB each)
-        let chunk = [], bytes = 0;
-        const flush = async () => {
-          if (!chunk.length) return;
-          const batch = fbDb.batch();
-          chunk.forEach(o => o.type === 'set' ? batch.set(o.ref, o.data) : batch.delete(o.ref));
-          await batch.commit();
-          chunk.forEach(o => {
-            if (o.key) { if (o.type === 'set') cloudSnapshot[o.key] = o.json; else delete cloudSnapshot[o.key]; }
-            if (o.done) o.done();
-          });
-          chunk = []; bytes = 0;
-        };
-        for (const o of ops) {
-          if (chunk.length >= 400 || (chunk.length && bytes + o.size > 6000000)) await flush();
-          chunk.push(o); bytes += o.size;
-        }
-        await flush();
-        ok = true;
+
+        await commitOps(blobOps);   // photos / files first, so a record never points at a missing file
+        await commitOps(ops);
       } catch (e) {
+        ok = false;
         console.error(e);
         showToast('Cloud save failed: ' + (e.code || e.message));
       } finally {
         syncing = false;
         if (syncAgain) { syncAgain = false; syncToCloud(); }
-        else if (ok) persistCache();
       }
+      return ok;
     }
 
     function addActivity(type, text) {
@@ -862,15 +811,15 @@
     }
 
     async function logout() {
-      if (CLOUD) { clearTimeout(syncTimer); await syncToCloud(); await fbAuth.signOut(); }
+      if (CLOUD) {
+        clearTimeout(syncTimer); await syncToCloud(); await fbAuth.signOut();
+        // On a device that is not "remembered", don't leave client data stored in the browser
+        let trusted = '0'; try { trusted = localStorage.getItem('lcms_trusted'); } catch (e) { /* ignore */ }
+        if (trusted !== '1') await IDB.clear();
+      }
       document.getElementById('app-view').classList.add('hidden');
       document.getElementById('login-view').classList.remove('hidden');
-      if (CLOUD) {
-        clearTimeout(persistTimer);
-        state = emptyState(); cloudSnapshot = {}; pendingPhotos = {}; pendingFiles = {}; photoMem = {}; fileMem = {};
-        if (!useLocalCache) await idbClearAll();   // 'Remember me' off: leave no copy of client data on this device
-        document.getElementById('login-password').value = ''; await loadPublicBranding();
-      }
+      if (CLOUD) { state = emptyState(); cloudSnapshot = {}; document.getElementById('login-password').value = ''; await loadPublicBranding(); }
       showToast('Logged out securely');
     }
 
@@ -1019,7 +968,7 @@
             else { list.unshift(rec); stat[nk]++; }
           };
           inServices.forEach(s => { const i = state.services.findIndex(x => x.id === s.id); if (i >= 0) state.services[i] = Object.assign({}, state.services[i], s); else state.services.push(s); });
-          inClients.forEach(c => upsert(state.clients, c, 'cNew', 'cUpd'));
+          inClients.forEach(c => { const rec = Object.assign({}, c); if (!state.clients.some(x => x.id === c.id)) rec.photoDataUrl = ''; upsert(state.clients, rec, 'cNew', 'cUpd'); });
           inApps.forEach(a => upsert(state.applications, a, 'aNew', 'aUpd'));
           inPays.forEach(p => upsert(state.payments, p, 'pNew', 'pUpd'));
 
@@ -1056,8 +1005,7 @@
       else if (currentPage === 'settings') renderSettings(main, card);
 
       lucide.createIcons();
-      // photos: opening a client profile fetches its photo; lists only show photos already on this device
-      hydratePhotos(main, currentPage === 'client-profile' || LIST_PHOTOS_FROM_CLOUD);
+      hydratePhotos();
     }
 
     // 1. DASHBOARD
@@ -1175,11 +1123,10 @@
     let clientsCard = '';
 
     function clientPhotoBox(c, cls) {
-      const url = photoOf(c);
-      if (url) return `<img src="${url}" alt="${c.fullName}" class="${cls} object-cover border border-slate-300 shrink-0" />`;
-      // photo exists in the database but is not on this device yet: show initials now, load it only when allowed
-      const pend = hasPhoto(c) ? ` data-photo-pending="${c.id}" data-photo-cls="${cls}"` : '';
-      return `<div${pend} class="${cls} bg-slate-900 text-amber-400 flex items-center justify-center font-bold shrink-0">${initials(c.fullName)}</div>`;
+      const src = photoSrc(c);
+      if (src) return `<img src="${src}" alt="${c.fullName}" class="${cls} object-cover border border-slate-300 shrink-0" />`;
+      const lazy = (CLOUD && c.photoV) ? ` data-photo="${c.id}" data-v="${c.photoV}" data-cls="${cls}" data-name="${escAttr(c.fullName)}"` : '';
+      return `<div${lazy} class="${cls} bg-slate-900 text-amber-400 flex items-center justify-center font-bold shrink-0">${initials(c.fullName)}</div>`;
     }
 
     function compressPhoto(file) {
@@ -1221,12 +1168,12 @@
     async function updateClientPhoto(id, input) {
       const f = input.files?.[0]; if (!f) return;
       const c = state.clients.find(x => x.id === id); if (!c) return;
-      try { attachPhoto(c, await compressPhoto(f)); } catch (err) { showToast('Could not read that photo'); input.value = ''; return; }
+      try { setClientPhoto(c, await compressPhoto(f)); } catch (err) { showToast('Could not read that photo'); input.value = ''; return; }
       saveState(); renderPage(); showToast('Photo updated');
     }
     function removeClientPhoto(id) {
       const c = state.clients.find(x => x.id === id); if (!c) return;
-      detachPhoto(c); saveState(); renderPage(); showToast('Photo removed');
+      clearClientPhoto(c); saveState(); renderPage(); showToast('Photo removed');
     }
     function nextId(prefix, list) {
       const nums = list.filter(x => String(x.id).startsWith(prefix)).map(x => parseInt(String(x.id).split('-').pop(), 10)).filter(n => !isNaN(n));
@@ -1470,6 +1417,7 @@
       }
       document.getElementById('list-pager-' + key).innerHTML = pagerHtml(key, u.page, pages);
       lucide.createIcons();
+      hydratePhotos();
     }
 
     function pagerHtml(key, page, pages) {
@@ -1691,7 +1639,8 @@
       const aId = nextId(yearPrefix('APP'), state.applications);
       const srv = state.services.find(s => s.id === fd.get('serviceId'));
       const fullName = fd.get('fullName');
-      state.clients.unshift({ id: cId, fullName, fatherName: fd.get('fatherName'), age: Number(fd.get('age') || 0), phone: fd.get('phone'), email: fd.get('email'), address: fd.get('address'), profession: fd.get('profession'), registrationDate: today(), photoDataUrl: newClientPhoto || '' });
+      state.clients.unshift({ id: cId, fullName, fatherName: fd.get('fatherName'), age: Number(fd.get('age') || 0), phone: fd.get('phone'), email: fd.get('email'), address: fd.get('address'), profession: fd.get('profession'), registrationDate: today(), photoDataUrl: '' });
+      if (newClientPhoto) setClientPhoto(state.clients[0], newClientPhoto);
       state.applications.unshift({ id: aId, clientId: cId, serviceId: fd.get('serviceId'), serviceName: srv?.serviceName || 'Legal Service', applicationDate: today(), department: fd.get('department'), status: 'Application Submitted', totalFees: Number(fd.get('totalFees') || 0), expectedDate: '', completedDate: '', remarks: fd.get('remarks') });
       const paid = Number(fd.get('amountPaid') || 0);
       if (paid > 0) state.payments.unshift({ id: 'TXN-' + Date.now().toString().slice(-6), clientId: cId, applicationId: aId, amount: paid, paymentMethod: fd.get('paymentMethod'), paymentDate: today(), notes: 'Initial payment' });
@@ -1836,7 +1785,8 @@
           <!-- Firebase Setup Card -->
           <div class="p-5 rounded-xl shadow-sm ${card} text-xs">
             <h2 class="text-sm font-bold mb-1">Database Status</h2>
-            <p class="opacity-70">${CLOUD ? 'Connected to Firebase. All records are private (sign-in required). Logo, wallpaper and login texts are saved in Firestore too and appear on the login screen automatically.' : 'Demo mode: data is saved only in this browser. Paste your Firebase config at the top of index.html to turn on the cloud database.'}</p>
+            <p class="opacity-70">${CLOUD ? 'Connected to Firebase. All records are private (sign-in required). Logo, wallpaper and login texts are saved in Firestore too and appear on the login screen automatically. To save your free daily limit, records are cached in this browser and only changes are downloaded.' : 'Demo mode: data is saved only in this browser. Paste your Firebase config at the top of index.html to turn on the cloud database.'}</p>
+            ${CLOUD ? `<button onclick="resetLocalCache()" class="mt-3 px-3 py-1.5 rounded-lg text-[11px] font-semibold border border-slate-400">Reload everything from cloud</button>` : ''}
           </div>
         </div>`;
     }
@@ -1978,15 +1928,16 @@
     function deleteDoc(id) { state.documents = state.documents.filter(d => d.id !== id); saveState(); renderPage(); showToast('Document deleted'); }
     async function downloadDoc(id) {
       const d = state.documents.find(x => x.id === id);
-      if (!d) return;
-      if (!d.dataUrl && !d.hasFile) { showToast('Demo file — upload a real .docx to download it.'); return; }
-      let url = '';
-      try {
-        if (!d.dataUrl && !pendingFiles[sid(d.id)] && !fileMem[sid(d.id)]) showToast('Getting file...');
-        url = await loadFile(d);
-      } catch (e) { showToast('Could not get file: ' + (e.code || e.message)); return; }
-      if (!url) { showToast('File not found in the database.'); return; }
-      const a = document.createElement('a'); a.href = url; a.download = d.fileName; a.click();
+      let url = d?.dataUrl || '';
+      if (!url && CLOUD && d?.hasFile) {
+        url = blobDirty['doc-' + id] || '';
+        if (!url) {
+          try { const s = await fbDb.collection('blobs').doc('doc-' + id).get(); url = s.exists ? s.data().data : ''; }
+          catch (e) { showToast('Download failed: ' + (e.code || e.message)); return; }
+        }
+      }
+      if (url) { const a = document.createElement('a'); a.href = url; a.download = d.fileName; a.click(); }
+      else showToast('Demo file — upload a real .docx to download it.');
     }
     function uploadEForm(input) {
       const file = input.files?.[0];
@@ -2146,7 +2097,9 @@
       if (CLOUD && file.size > MAX_DOC_BYTES) { showToast('File too big (max 700 KB). Compress it or use a smaller scan.'); return; }
       const reader = new FileReader();
       reader.onload = () => {
-        state.documents.unshift({ id: 'DOC-' + Date.now(), clientId: client.id, clientName: client.fullName, fileName: file.name, docType: 'Affidavit (.docx)', uploadDate: today(), fileSize: Math.round(file.size / 1024) + ' KB', dataUrl: reader.result });
+        const rec = { id: 'DOC-' + Date.now(), clientId: client.id, clientName: client.fullName, fileName: file.name, docType: 'Affidavit (.docx)', uploadDate: today(), fileSize: Math.round(file.size / 1024) + ' KB', dataUrl: reader.result };
+        if (CLOUD) { blobDirty['doc-' + rec.id] = rec.dataUrl; rec.hasFile = true; delete rec.dataUrl; }
+        state.documents.unshift(rec);
         saveState(); closeModal('dynamic-modal'); renderPage(); showToast('Attached: ' + file.name);
       };
       reader.readAsDataURL(file);
@@ -2221,11 +2174,11 @@
       const email = document.getElementById('login-email').value.trim();
       const pwd = document.getElementById('login-password').value;
       const remember = document.getElementById('remember-me').checked;
-      useLocalCache = remember; try { localStorage.setItem('lcms_remember', remember ? '1' : '0'); } catch (e) { /* ignore */ }
       const btn = e.target.querySelector('button[type=submit]');
       btn.disabled = true; btn.textContent = 'Signing in...';
       try {
         await fbAuth.setPersistence(remember ? firebase.auth.Auth.Persistence.LOCAL : firebase.auth.Auth.Persistence.SESSION);
+        try { localStorage.setItem('lcms_trusted', remember ? '1' : '0'); } catch (e) { /* ignore */ }
         await fbAuth.signInWithEmailAndPassword(email, pwd);
         // onAuthStateChanged below loads the data and opens the app
       } catch (err) {
