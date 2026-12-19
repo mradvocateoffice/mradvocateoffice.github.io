@@ -452,7 +452,36 @@
 
     // --- HELPERS ---
     const fmt = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
-    const today = () => new Date().toISOString().split('T')[0];
+    const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+    let chartYear = String(new Date().getFullYear());   // year shown in the dashboard chart ('all' = every year)
+    const yearPrefix = (p) => p + '-' + new Date().getFullYear() + '-';   // CL-2027-0001, APP-2028-0001 ... (never stuck on 2026)
+    const appPaid = (appId) => state.payments.filter(p => p.applicationId === appId).reduce((s, p) => s + Number(p.amount || 0), 0);
+    function daysBetween(from, to) {
+      const f = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(from || '')), g = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(to || ''));
+      if (!f || !g) return null;
+      return Math.round((Date.UTC(+g[1], +g[2] - 1, +g[3]) - Date.UTC(+f[1], +f[2] - 1, +f[3])) / 86400000);
+    }
+    function appDays(a) {   // days since applied (or days it took, if completed)
+      const done = a.status === 'Completed' && a.completedDate;
+      return daysBetween(a.applicationDate, done ? a.completedDate : today());
+    }
+    function appDaysText(a) {
+      const n = appDays(a);
+      if (n === null) return '';
+      if (n < 0) return 'Future date';
+      const done = a.status === 'Completed' && a.completedDate;
+      const w = n === 0 ? 'same day' : n === 1 ? '1 day' : n + ' days';
+      return done ? 'Done in ' + w : (n === 0 ? 'Applied today' : w + ' ago');
+    }
+    function chartYearList() {
+      const ys = new Set([new Date().getFullYear()]);
+      const add = (d) => { const y = String(d || '').slice(0, 4); if (/^\d{4}$/.test(y)) ys.add(Number(y)); };
+      state.clients.forEach(c => add(c.registrationDate));
+      state.payments.forEach(p => add(p.paymentDate));
+      state.applications.forEach(a => add(a.applicationDate));
+      return [...ys].sort((a, b) => b - a);   // newest first; the current year is always there, so 2027, 2028 ... appear automatically
+    }
+    function setChartYear(v) { chartYear = v; renderPage(); }
     const initials = (name) => (name || 'CL').split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase();
 
     function getClientFin(clientId) {
@@ -610,14 +639,54 @@
     // --- EXCEL EXPORT & IMPORT ---
     function exportExcel() {
       try {
+        const money = (n) => Number(n || 0);
+        // One row per client + service, with personal details, applied date, fees, paid and balance
+        const report = [];
+        const mk = (c, a, tot) => {
+          const paid = a ? appPaid(a.id) : '';
+          return {
+            'Client ID': c.id, 'Full Name': c.fullName, "Father's Name": c.fatherName || '', 'Age': c.age || '', 'Phone': c.phone || '', 'Email': c.email || '',
+            'Address': c.address || '', 'Profession': c.profession || '', 'Registration Date': c.registrationDate || '',
+            'Application ID': a ? a.id : '', 'Service ID': a ? a.serviceId : '', 'Service': a ? a.serviceName : '', 'Department': a ? a.department : '',
+            'Applied Date': a ? a.applicationDate : '', 'Days Elapsed': a ? (appDays(a) ?? '') : '', 'Status': a ? a.status : '',
+            'Expected Date': a ? (a.expectedDate || '') : '', 'Completed Date': a ? (a.completedDate || '') : '',
+            'Service Fees': a ? money(a.totalFees) : '', 'Paid (this service)': a ? money(paid) : '', 'Balance (this service)': a ? Math.max(0, money(a.totalFees) - money(paid)) : '',
+            'Remarks': a ? (a.remarks || '') : '',
+            'Client Total Fees': tot.fees, 'Client Total Paid': tot.paid, 'Client Balance': tot.balance
+          };
+        };
+        state.clients.forEach(c => {
+          const apps = state.applications.filter(a => a.clientId === c.id);
+          const fees = apps.reduce((s, a) => s + money(a.totalFees), 0);
+          const paid = state.payments.filter(p => p.clientId === c.id).reduce((s, p) => s + money(p.amount), 0);
+          const tot = { fees, paid, balance: Math.max(0, fees - paid) };
+          if (!apps.length) report.push(mk(c, null, tot)); else apps.forEach(a => report.push(mk(c, a, tot)));
+        });
+        const nameOf = (id) => (state.clients.find(c => c.id === id) || {}).fullName || '';
+        const svcOf = (id) => (state.applications.find(a => a.id === id) || {}).serviceName || '';
+        const pays = state.payments.map(p => ({
+          'Payment ID': p.id, 'Client ID': p.clientId, 'Client Name': nameOf(p.clientId), 'Application ID': p.applicationId || '', 'Service': svcOf(p.applicationId),
+          'Amount Paid': money(p.amount), 'Payment Method': p.paymentMethod || '', 'Payment Date': p.paymentDate || '', 'Notes': p.notes || ''
+        }));
+        const docs = state.documents.map(d => ({ 'Client ID': d.clientId, 'Client Name': d.clientName || nameOf(d.clientId), 'File Name': d.fileName, 'Type': d.docType, 'Upload Date': d.uploadDate, 'Size': d.fileSize }));
+        const readme = [
+          ['LCMS Full Backup — how to use'],
+          ['"Client Full Report": one row per client + service (personal details, applied date, fees, paid, balance). Edit or add rows here, then Import.'],
+          ['"Payments": every payment with its date, method and service. If this sheet is present, payments are restored from it.'],
+          ['"Services": your service list with default fees.'],
+          ['"Documents": list of uploaded files (for reference only; the files themselves are not stored in Excel).'],
+          ['Import adds new records and updates existing ones with the same ID. Nothing is deleted.'],
+          ['Paid / Balance columns are calculated. They are used only when the file has no "Payments" sheet.']
+        ];
+        const sheet = (rows, widths) => { const ws = XLSX.utils.json_to_sheet(rows); if (rows.length) ws['!cols'] = Object.keys(rows[0]).map(k => ({ wch: Math.min(40, Math.max(12, k.length + 2)) })); return ws; };
         const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.clients.map(({ photoDataUrl, ...rest }) => rest)), 'Clients');
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.applications), 'Applications');
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.payments), 'Payments');
+        XLSX.utils.book_append_sheet(wb, sheet(report), 'Client Full Report');
+        XLSX.utils.book_append_sheet(wb, sheet(pays), 'Payments');
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.services), 'Services');
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.documents.map(({ dataUrl, ...rest }) => rest)), 'Documents');
-        XLSX.writeFile(wb, `LCMS_Backup_${today()}.xlsx`);
-        showToast('Excel backup (.xlsx) exported successfully!');
+        XLSX.utils.book_append_sheet(wb, sheet(docs), 'Documents');
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(readme), 'Read Me');
+        XLSX.writeFile(wb, `LCMS_Full_Backup_${today()}.xlsx`);
+        showToast(`Exported ${state.clients.length} clients, ${state.applications.length} services, ${state.payments.length} payments`);
       } catch (err) {
         showToast('Excel export failed: ' + err.message);
       }
@@ -630,18 +699,98 @@
       reader.onload = (e) => {
         try {
           const wb = XLSX.read(e.target.result, { type: 'array' });
-          const get = (name) => wb.Sheets[name] ? XLSX.utils.sheet_to_json(wb.Sheets[name]) : null;
-          if (get('Clients')?.length) { const old = {}; state.clients.forEach(c => old[c.id] = c.photoDataUrl || ''); state.clients = get('Clients').map(c => Object.assign(c, { photoDataUrl: old[c.id] || '' })); }
-          if (get('Applications')?.length) state.applications = get('Applications');
-          if (get('Payments')?.length) state.payments = get('Payments');
-          if (get('Services')?.length) state.services = get('Services');
-          if (get('Documents')?.length) state.documents = get('Documents');
+          const rows = (name) => wb.Sheets[name] ? XLSX.utils.sheet_to_json(wb.Sheets[name], { defval: '', raw: true }) : null;
+          const str = (v) => String(v === undefined || v === null ? '' : v).trim();
+          const num = (v) => Number(String(v === undefined || v === null ? '' : v).replace(/[^0-9.\-]/g, '')) || 0;
+          const val = (r, ...keys) => { for (const k of keys) if (r[k] !== undefined && r[k] !== '') return r[k]; return ''; };
+          const pad = (n) => String(n).padStart(2, '0');
+          const normDate = (v) => {
+            if (v === undefined || v === null || v === '') return '';
+            if (typeof v === 'number' && v > 20000) { const d = new Date(Math.round((v - 25569) * 86400000)); return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()); }
+            const s = String(v).trim();
+            let m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s); if (m) return m[1] + '-' + pad(m[2]) + '-' + pad(m[3]);
+            m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec(s); if (m) return m[3] + '-' + pad(m[2]) + '-' + pad(m[1]);
+            return s;
+          };
+
+          const report = rows('Client Full Report');
+          const legacyClients = rows('Clients');
+          if (!report?.length && !legacyClients?.length) throw new Error('No "Client Full Report" sheet found in this file');
+
+          const inClients = [], inApps = [], inPays = [];
+          const paidByApp = {};
+          const clientKey = {};   // name|phone -> client id (for rows without Client ID)
+
+          if (report?.length) {
+            report.forEach(r => {
+              const name = str(val(r, 'Full Name', 'Name', 'Client Name'));
+              if (!name) return;
+              const phone = str(val(r, 'Phone', 'Mobile'));
+              const key = (name + '|' + phone).toLowerCase();
+              let cid = str(val(r, 'Client ID'));
+              if (!cid) {
+                const old = state.clients.find(c => (c.fullName + '|' + c.phone).toLowerCase() === key);
+                cid = clientKey[key] || (old && old.id) || '';
+              }
+              if (!cid) {
+                const yr = (normDate(val(r, 'Registration Date')) || today()).slice(0, 4);
+                cid = nextId('CL-' + yr + '-', [...state.clients, ...inClients]);
+              }
+              clientKey[key] = cid;
+              if (!inClients.find(c => c.id === cid)) {
+                inClients.push({ id: cid, fullName: name, fatherName: str(val(r, "Father's Name", 'Father Name', 'Father')), age: num(val(r, 'Age')), phone, email: str(val(r, 'Email')), address: str(val(r, 'Address')), profession: str(val(r, 'Profession')), registrationDate: normDate(val(r, 'Registration Date')) || today() });
+              }
+              const sName = str(val(r, 'Service', 'Service Name'));
+              let aid = str(val(r, 'Application ID'));
+              if (sName || aid) {
+                const applied = normDate(val(r, 'Applied Date', 'Application Date')) || today();
+                if (!aid) aid = nextId('APP-' + applied.slice(0, 4) + '-', [...state.applications, ...inApps]);
+                const sid = str(val(r, 'Service ID'));
+                const svc = state.services.find(s => s.id === sid) || state.services.find(s => s.serviceName.toLowerCase() === sName.toLowerCase());
+                const st = str(val(r, 'Status'));
+                inApps.push({ id: aid, clientId: cid, serviceId: sid || (svc && svc.id) || 'CUSTOM', serviceName: sName || (svc && svc.serviceName) || 'Legal Service', applicationDate: applied, department: str(val(r, 'Department')), status: APP_STATUSES.includes(st) ? st : 'Application Submitted', totalFees: num(val(r, 'Service Fees', 'Fees', 'Total Fees')), expectedDate: normDate(val(r, 'Expected Date')), completedDate: normDate(val(r, 'Completed Date')), remarks: str(val(r, 'Remarks')) });
+                paidByApp[aid] = num(val(r, 'Paid (this service)', 'Paid', 'Amount Paid'));
+              }
+            });
+          } else {
+            // Older backup format (separate Clients / Applications sheets)
+            legacyClients.forEach(c => { if (c.id) inClients.push(Object.assign({}, c, { photoDataUrl: undefined })); });
+            (rows('Applications') || []).forEach(a => { if (a.id) inApps.push(Object.assign({}, a, { applicationDate: normDate(a.applicationDate), expectedDate: normDate(a.expectedDate), completedDate: normDate(a.completedDate) })); });
+          }
+
+          const paySheet = rows('Payments');
+          if (paySheet?.length) {
+            paySheet.forEach(p => {
+              const amount = num(val(p, 'Amount Paid', 'Amount', 'amount'));
+              const clientId = str(val(p, 'Client ID', 'clientId'));
+              if (amount <= 0 || !clientId) return;
+              inPays.push({ id: str(val(p, 'Payment ID', 'id')) || 'TXN-' + Math.random().toString(36).slice(2, 8).toUpperCase(), clientId, applicationId: str(val(p, 'Application ID', 'applicationId')), amount, paymentMethod: str(val(p, 'Payment Method', 'Method', 'paymentMethod')) || 'Cash', paymentDate: normDate(val(p, 'Payment Date', 'paymentDate')) || today(), notes: str(val(p, 'Notes', 'notes')) });
+            });
+          } else {
+            inApps.forEach(a => { if (paidByApp[a.id] > 0) inPays.push({ id: 'TXN-IMP-' + a.id, clientId: a.clientId, applicationId: a.id, amount: paidByApp[a.id], paymentMethod: 'Imported', paymentDate: a.applicationDate, notes: 'Imported from Excel' }); });
+          }
+          const inServices = (rows('Services') || []).filter(s => s.id && s.serviceName);
+
+          const ok = confirm(`Import from "${file.name}"?\n\n• ${inClients.length} client(s)\n• ${inApps.length} service application(s)\n• ${inPays.length} payment(s)\n• ${inServices.length} service type(s)\n\nNew records are added. Records with the same ID are updated. Nothing is deleted.`);
+          if (!ok) return;
+
+          const stat = { cNew: 0, cUpd: 0, aNew: 0, aUpd: 0, pNew: 0, pUpd: 0 };
+          const upsert = (list, rec, nk, uk) => {
+            const i = list.findIndex(x => x.id === rec.id);
+            if (i >= 0) { const clean = Object.fromEntries(Object.entries(rec).filter(([, v]) => v !== undefined)); list[i] = Object.assign({}, list[i], clean); stat[uk]++; }
+            else { list.unshift(rec); stat[nk]++; }
+          };
+          inServices.forEach(s => { const i = state.services.findIndex(x => x.id === s.id); if (i >= 0) state.services[i] = Object.assign({}, state.services[i], s); else state.services.push(s); });
+          inClients.forEach(c => upsert(state.clients, Object.assign({ photoDataUrl: '' }, c), 'cNew', 'cUpd'));
+          inApps.forEach(a => upsert(state.applications, a, 'aNew', 'aUpd'));
+          inPays.forEach(p => upsert(state.payments, p, 'pNew', 'pUpd'));
+
           saveState();
-          addActivity('client', `Excel backup imported from ${file.name}`);
-          showToast('Excel backup restored successfully!');
+          addActivity('client', `Excel imported from ${file.name}: ${stat.cNew} new / ${stat.cUpd} updated clients`);
+          showToast(`Imported: clients ${stat.cNew} new + ${stat.cUpd} updated, services ${stat.aNew} new + ${stat.aUpd} updated, payments ${stat.pNew} new`);
           renderPage();
         } catch (err) {
-          showToast('Invalid Excel file: ' + err.message);
+          showToast('Import failed: ' + err.message);
         }
       };
       reader.readAsArrayBuffer(file);
@@ -702,7 +851,17 @@
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          <div class="p-5 rounded-xl shadow-sm ${card}"><h3 class="text-sm font-bold mb-3">Monthly Client Registration & Revenue</h3><div class="h-60"><canvas id="chart-rev"></canvas></div></div>
+          <div class="p-5 rounded-xl shadow-sm ${card}">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <h3 class="text-sm font-bold">Monthly Client Registration & Revenue</h3>
+              <select onchange="setChartYear(this.value)" class="px-2 py-1 border rounded-lg text-xs bg-white text-slate-900">
+                ${chartYearList().map(y => `<option value="${y}" ${String(y) === chartYear ? 'selected' : ''}>${y}</option>`).join('')}
+                <option value="all" ${chartYear === 'all' ? 'selected' : ''}>All years</option>
+              </select>
+            </div>
+            <p id="chart-rev-summary" class="text-[11px] opacity-70 mb-2"></p>
+            <div class="h-60"><canvas id="chart-rev"></canvas></div>
+          </div>
           <div class="p-5 rounded-xl shadow-sm ${card}"><h3 class="text-sm font-bold mb-3">Completed vs Under Process</h3><div class="h-60"><canvas id="chart-work"></canvas></div></div>
         </div>
 
@@ -720,24 +879,26 @@
           </div>
         </div>`;
 
-      // Monthly Client Registration & Revenue — calculated from real records (last 12 months)
-      const monthList = [];
-      const nowD = new Date();
-      for (let i = 11; i >= 0; i--) {
-        const d = new Date(nowD.getFullYear(), nowD.getMonth() - i, 1);
-        monthList.push({
-          key: d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'),
-          label: d.toLocaleString('en-IN', { month: 'short' }) + " '" + String(d.getFullYear()).slice(2)
-        });
+      // Monthly Client Registration & Revenue — real data for ANY year (pick it in the dropdown)
+      const ysList = chartYearList();
+      if (chartYear !== 'all' && !ysList.includes(Number(chartYear))) chartYear = String(new Date().getFullYear());
+      const periods = [];
+      if (chartYear === 'all') {
+        for (let y = ysList[ysList.length - 1]; y <= ysList[0]; y++) periods.push({ key: String(y), label: String(y) });
+      } else {
+        ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+          .forEach((n, i) => periods.push({ key: chartYear + '-' + String(i + 1).padStart(2, '0'), label: n }));
       }
-      const regData = monthList.map(m => state.clients.filter(c => String(c.registrationDate || '').startsWith(m.key)).length);
-      const revData = monthList.map(m => state.payments
+      const regData = periods.map(m => state.clients.filter(c => String(c.registrationDate || '').startsWith(m.key)).length);
+      const revData = periods.map(m => state.payments
         .filter(p => String(p.paymentDate || '').startsWith(m.key))
         .reduce((s, p) => s + Number(p.amount || 0), 0));
+      const sumEl = document.getElementById('chart-rev-summary');
+      if (sumEl) sumEl.textContent = (chartYear === 'all' ? 'All years' : chartYear) + ': ' + regData.reduce((x, y) => x + y, 0) + ' new client(s) • ' + fmt(revData.reduce((x, y) => x + y, 0)) + ' received';
 
       chartInstances.push(new Chart(document.getElementById('chart-rev'), {
         data: {
-          labels: monthList.map(m => m.label),
+          labels: periods.map(m => m.label),
           datasets: [
             { type: 'bar', label: 'New Clients', data: regData, backgroundColor: 'rgba(59,130,246,0.65)', borderRadius: 4, yAxisID: 'yClients', order: 2 },
             { type: 'line', label: 'Revenue Received (₹)', data: revData, borderColor: '#10b981', backgroundColor: 'rgba(16,185,129,0.15)', fill: true, tension: 0.3, yAxisID: 'yRevenue', order: 1 }
@@ -826,7 +987,7 @@
       c.photoDataUrl = ''; saveState(); renderPage(); showToast('Photo removed');
     }
     function nextId(prefix, list) {
-      const nums = list.map(x => parseInt(String(x.id).split('-').pop(), 10)).filter(n => !isNaN(n));
+      const nums = list.filter(x => String(x.id).startsWith(prefix)).map(x => parseInt(String(x.id).split('-').pop(), 10)).filter(n => !isNaN(n));
       return prefix + String((nums.length ? Math.max(...nums) : 0) + 1).padStart(4, '0');
     }
 
@@ -982,25 +1143,29 @@
         <div class="p-5 rounded-xl shadow-sm ${card}">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <h3 class="text-sm font-bold">Applications / Services (${apps.length})</h3>
-            <a href="#add-service-panel" onclick="document.getElementById('add-service-panel').scrollIntoView({behavior:'smooth'}); return false;" class="no-print px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">+ Add Service</a>
+            <button type="button" data-add-svc-btn onclick="toggleAddService()" class="no-print px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">+ Add Service</button>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left text-xs">
-              <thead><tr class="border-b opacity-70"><th class="py-2">App ID</th><th>Service</th><th>Department</th><th>Fees</th><th>Status</th><th class="no-print"></th></tr></thead>
+              <thead><tr class="border-b opacity-70"><th class="py-2">App ID</th><th>Service</th><th>Department</th><th>Applied Date / Days</th><th>Fees</th><th>Paid</th><th>Balance</th><th>Status</th><th class="no-print"></th></tr></thead>
               <tbody class="divide-y divide-slate-200/40">
                 ${apps.map(a => `<tr>
-                  <td class="py-2 font-mono">${a.id}</td><td class="font-semibold">${a.serviceName}</td><td>${a.department}</td><td>${fmt(a.totalFees)}</td>
+                  <td class="py-2 font-mono">${a.id}</td><td class="font-semibold">${a.serviceName}</td><td>${a.department}</td>
+                  <td><input type="date" value="${a.applicationDate || ''}" onchange="updateAppDate('${a.id}', this.value)" class="px-1.5 py-1 border rounded text-[11px] bg-white text-slate-900" /><div class="text-[10px] font-semibold mt-0.5 ${a.status === 'Completed' ? 'text-emerald-600' : 'text-amber-600'}">${appDaysText(a)}</div></td>
+                  <td>${fmt(a.totalFees)}</td><td class="text-emerald-600">${fmt(appPaid(a.id))}</td><td class="text-rose-600 font-semibold">${fmt(Math.max(0, Number(a.totalFees || 0) - appPaid(a.id)))}</td>
                   <td><select onchange="updateAppStatus('${a.id}', this.value)" class="px-2 py-1 border rounded text-[11px] bg-white text-slate-900">
                     ${APP_STATUSES.map(st => `<option ${a.status === st ? 'selected' : ''}>${st}</option>`).join('')}
                   </select></td>
                   <td class="no-print text-right"><button onclick="deleteApplication('${a.id}')" class="px-2 py-1 rounded bg-rose-100 text-rose-600 text-[11px]">Remove</button></td>
-                </tr>`).join('') || '<tr><td colspan="6" class="py-3 opacity-60">No services yet. Add one below.</td></tr>'}
+                </tr>`).join('') || '<tr><td colspan="9" class="py-3 opacity-60">No services yet. Use the Add Service button below.</td></tr>'}
               </tbody>
             </table>
           </div>
 
-          <!-- ADD SERVICE PANEL (multiple services at once) -->
-          <div id="add-service-panel" class="mt-5 pt-5 border-t border-slate-200/60 no-print">
+          <button type="button" data-add-svc-btn onclick="toggleAddService()" class="no-print mt-4 w-full py-2.5 rounded-lg border-2 border-dashed border-amber-500 text-amber-600 text-xs font-bold hover:bg-amber-50">+ Add Service</button>
+
+          <!-- ADD SERVICE PANEL (hidden until you press Add Service) -->
+          <div id="add-service-panel" class="hidden mt-5 pt-5 border-t border-slate-200/60 no-print">
             <h4 class="text-sm font-bold">+ Add Service for ${c.fullName}</h4>
             <p class="text-[11px] opacity-70 mb-3">Tick one or more services (e.g. PRC / Domicile and Land Holding documents). Each one becomes a separate application, and you can adjust its fee.</p>
             <form onsubmit="saveClientServices(event, '${c.id}')" oninput="updateSvcTotal(this)" onchange="updateSvcTotal(this)" class="space-y-3 text-xs">
@@ -1017,7 +1182,8 @@
                   <div class="flex items-center gap-1"><span class="opacity-60">₹</span><input name="customFee" type="number" min="0" placeholder="Fee" class="w-20 px-2 py-1.5 border border-slate-300 rounded bg-white text-slate-900" /></div>
                 </div>
               </div>
-              <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div><label class="block font-semibold mb-1">Applied Date</label><input name="appliedDate" type="date" required value="${today()}" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
                 <div><label class="block font-semibold mb-1">Department</label><input name="department" value="DC Office, Diphu" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
                 <div><label class="block font-semibold mb-1">Amount Paid Now (₹)</label><input name="amountPaid" type="number" min="0" value="0" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900" /></div>
                 <div><label class="block font-semibold mb-1">Payment Method</label><select name="paymentMethod" class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"><option>UPI</option><option>Cash</option><option>Bank Transfer</option></select></div>
@@ -1107,8 +1273,8 @@
     function saveNewClient(e) {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const cId = nextId('CL-2026-', state.clients);
-      const aId = nextId('APP-2026-', state.applications);
+      const cId = nextId(yearPrefix('CL'), state.clients);
+      const aId = nextId(yearPrefix('APP'), state.applications);
       const srv = state.services.find(s => s.id === fd.get('serviceId'));
       const fullName = fd.get('fullName');
       state.clients.unshift({ id: cId, fullName, fatherName: fd.get('fatherName'), age: Number(fd.get('age') || 0), phone: fd.get('phone'), email: fd.get('email'), address: fd.get('address'), profession: fd.get('profession'), registrationDate: today(), photoDataUrl: newClientPhoto || '' });
@@ -1125,10 +1291,10 @@
     function renderUnderProcess(main, card) {
       const apps = state.applications.filter(a => a.status !== 'Completed');
       main.innerHTML = `<div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs">
-        <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">App ID</th><th class="p-3.5">Client</th><th class="p-3.5">Service</th><th class="p-3.5">Department</th><th class="p-3.5">Status</th></tr></thead>
+        <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">App ID</th><th class="p-3.5">Client</th><th class="p-3.5">Service</th><th class="p-3.5">Department</th><th class="p-3.5">Applied</th><th class="p-3.5">Days Gone</th><th class="p-3.5">Status</th></tr></thead>
         <tbody class="divide-y divide-slate-200/40">${apps.map(a => {
           const c = state.clients.find(x => x.id === a.clientId);
-          return `<tr><td class="p-3.5 font-mono">${a.id}</td><td class="p-3.5 font-bold">${c?.fullName || '—'}</td><td class="p-3.5">${a.serviceName}</td><td class="p-3.5">${a.department}</td>
+          return `<tr><td class="p-3.5 font-mono">${a.id}</td><td class="p-3.5 font-bold">${c?.fullName || '—'}</td><td class="p-3.5">${a.serviceName}</td><td class="p-3.5">${a.department}</td><td class="p-3.5">${a.applicationDate || '—'}</td><td class="p-3.5 font-semibold text-amber-600">${appDaysText(a)}</td>
           <td class="p-3.5"><select onchange="updateAppStatus('${a.id}', this.value)" class="px-2 py-1 border rounded bg-white text-slate-900">${APP_STATUSES.map(st => `<option ${a.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td></tr>`;
         }).join('')}</tbody></table></div></div>`;
     }
@@ -1359,11 +1525,33 @@
       if (app) { app.status = status; app.completedDate = status === 'Completed' ? today() : ''; saveState(); addActivity('application', `${appId} updated to ${status}`); showToast(`Status: ${status}`); renderPage(); }
     }
     function deleteClient(id) {
+      const c = state.clients.find(x => x.id === id);
+      if (!c) return;
+      const nApps = state.applications.filter(a => a.clientId === id).length;
+      const pays = state.payments.filter(p => p.clientId === id);
+      const nDocs = state.documents.filter(d => d.clientId === id).length;
+      const paid = pays.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const warn = `⚠️ WARNING: DELETE CLIENT?\n\n${c.fullName} (${c.id})\n\nThis will PERMANENTLY delete:\n• ${nApps} service application(s)\n• ${pays.length} payment record(s) (${fmt(paid)} received)\n• ${nDocs} uploaded document(s)\n\nThis cannot be undone. Tip: use Export Excel first to keep a backup.\n\nPress OK to delete, or Cancel to keep the client.`;
+      if (!confirm(warn)) return;
       state.clients = state.clients.filter(c => c.id !== id);
       state.applications = state.applications.filter(a => a.clientId !== id);
       state.payments = state.payments.filter(p => p.clientId !== id);
       state.documents = state.documents.filter(d => d.clientId !== id);
       saveState(); showToast('Client deleted'); navigate('clients');
+    }
+    function toggleAddService() {
+      const p = document.getElementById('add-service-panel');
+      if (!p) return;
+      const opening = p.classList.contains('hidden');
+      p.classList.toggle('hidden', !opening);
+      document.querySelectorAll('[data-add-svc-btn]').forEach(b => { b.textContent = opening ? '× Close Add Service' : '+ Add Service'; });
+      if (opening) p.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    function updateAppDate(appId, value) {
+      const app = state.applications.find(a => a.id === appId);
+      if (!app || !value) return;
+      app.applicationDate = value;
+      saveState(); renderPage(); showToast('Applied date updated');
     }
     function updateSvcTotal(form) {
       const fd = new FormData(form);
@@ -1388,9 +1576,10 @@
       if (customName) items.push({ serviceId: 'CUSTOM', serviceName: customName, fees: Number(fd.get('customFee') || 0) });
       if (!items.length) { showToast('Please select at least one service'); return; }
 
+      const applied = fd.get('appliedDate') || today();
       const created = [];
       items.forEach(it => {
-        const app = { id: nextId('APP-2026-', state.applications), clientId, serviceId: it.serviceId, serviceName: it.serviceName, applicationDate: today(), department: fd.get('department') || '', status: 'Application Submitted', totalFees: it.fees, expectedDate: '', completedDate: '', remarks: fd.get('remarks') || '' };
+        const app = { id: nextId(yearPrefix('APP'), state.applications), clientId, serviceId: it.serviceId, serviceName: it.serviceName, applicationDate: applied, department: fd.get('department') || '', status: 'Application Submitted', totalFees: it.fees, expectedDate: '', completedDate: '', remarks: fd.get('remarks') || '' };
         state.applications.unshift(app);
         created.push(app);
       });
@@ -1402,7 +1591,7 @@
         const isLast = i === created.length - 1;
         const amt = isLast ? remaining : Math.min(remaining, app.totalFees);
         if (amt <= 0) return;
-        state.payments.unshift({ id: 'TXN-' + String(Date.now() + i).slice(-6), clientId, applicationId: app.id, amount: amt, paymentMethod: fd.get('paymentMethod'), paymentDate: today(), notes: 'Advance for ' + app.serviceName });
+        state.payments.unshift({ id: 'TXN-' + String(Date.now() + i).slice(-6), clientId, applicationId: app.id, amount: amt, paymentMethod: fd.get('paymentMethod'), paymentDate: applied, notes: 'Advance for ' + app.serviceName });
         remaining -= amt;
       });
 
@@ -1539,19 +1728,28 @@
     function openPaymentModal(clientId = '') {
       showDynamicModal(`<form onsubmit="savePayment(event)" class="space-y-3 text-xs">
         <h3 class="text-base font-bold">Record Payment</h3>
-        <div><label class="block font-semibold mb-1">Client</label><select name="clientId" class="w-full px-3 py-2 border rounded-lg">${state.clients.map(c => `<option value="${c.id}" ${c.id === clientId ? 'selected' : ''}>${c.fullName}</option>`).join('')}</select></div>
+        <div><label class="block font-semibold mb-1">Client</label><select name="clientId" onchange="fillPaymentServices(this.form)" class="w-full px-3 py-2 border rounded-lg">${state.clients.map(c => `<option value="${c.id}" ${c.id === clientId ? 'selected' : ''}>${c.fullName}</option>`).join('')}</select></div>
+        <div><label class="block font-semibold mb-1">Payment for Service</label><select name="applicationId" class="w-full px-3 py-2 border rounded-lg"></select></div>
+        <div><label class="block font-semibold mb-1">Payment Date</label><input name="paymentDate" type="date" value="${today()}" class="w-full px-3 py-2 border rounded-lg" /></div>
         <div><label class="block font-semibold mb-1">Amount (₹) *</label><input name="amount" type="number" required min="1" class="w-full px-3 py-2 border rounded-lg" /></div>
         <div><label class="block font-semibold mb-1">Method</label><select name="paymentMethod" class="w-full px-3 py-2 border rounded-lg"><option>UPI</option><option>Cash</option><option>Bank Transfer</option></select></div>
         <div><label class="block font-semibold mb-1">Notes</label><input name="notes" placeholder="Installment / Balance" class="w-full px-3 py-2 border rounded-lg" /></div>
         <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal('dynamic-modal')" class="px-4 py-2 rounded-lg bg-slate-100">Cancel</button><button type="submit" class="px-4 py-2 rounded-lg bg-amber-500 font-semibold">Save Payment</button></div>
       </form>`);
+      setTimeout(() => { const f = document.querySelector('#dynamic-modal form'); if (f) fillPaymentServices(f); }, 0);
+    }
+    function fillPaymentServices(form) {
+      const sel = form.elements['applicationId'];
+      const apps = state.applications.filter(a => a.clientId === form.elements['clientId'].value);
+      const firstDue = apps.find(a => Number(a.totalFees || 0) - appPaid(a.id) > 0);
+      sel.innerHTML = apps.map(a => `<option value="${a.id}" ${a === firstDue ? 'selected' : ''}>${a.serviceName} — due ${fmt(Math.max(0, Number(a.totalFees || 0) - appPaid(a.id)))}</option>`).join('') || '<option value="">(no service yet)</option>';
     }
     function savePayment(e) {
       e.preventDefault();
       const fd = new FormData(e.target);
       const clientId = fd.get('clientId');
-      const app = state.applications.find(a => a.clientId === clientId);
-      const p = { id: 'TXN-' + Date.now().toString().slice(-6), clientId, applicationId: app?.id || '', amount: Number(fd.get('amount')), paymentMethod: fd.get('paymentMethod'), paymentDate: today(), notes: fd.get('notes') || 'Payment received' };
+      const app = state.applications.find(a => a.id === fd.get('applicationId') && a.clientId === clientId) || state.applications.find(a => a.clientId === clientId);
+      const p = { id: 'TXN-' + Date.now().toString().slice(-6), clientId, applicationId: app?.id || '', amount: Number(fd.get('amount')), paymentMethod: fd.get('paymentMethod'), paymentDate: fd.get('paymentDate') || today(), notes: fd.get('notes') || 'Payment received' };
       state.payments.unshift(p);
       addActivity('payment', `Payment of ${fmt(p.amount)} received (${p.paymentMethod})`);
       saveState(); closeModal('dynamic-modal'); renderPage(); showToast('Payment recorded!');
@@ -1667,7 +1865,7 @@
       // Real login: no demo email/password, and no pre-filled values
       document.getElementById('login-email').value = '';
       document.getElementById('login-password').value = '';
-      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in Cloud.';
+      document.getElementById('login-hint').textContent = 'Secure cloud login. Your data is stored in Firebase.';
       document.getElementById('forgot-email').placeholder = 'your-email@example.com';
       fbAuth.onAuthStateChanged(async (user) => {
         const btn = document.querySelector('#login-form button[type=submit]');
