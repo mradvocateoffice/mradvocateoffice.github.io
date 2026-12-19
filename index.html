@@ -619,6 +619,8 @@
     }
 
     function navigate(page, clientId = null) {
+      const prevPage = currentPage;
+      if (LIST_KEY[page] && prevPage !== 'client-profile') delete listUI[LIST_KEY[page]];   // fresh page 1 unless returning from a profile
       currentPage = page;
       if (clientId) selectedClientId = clientId;
       toggleMobileMenu(false);
@@ -991,44 +993,95 @@
       return prefix + String((nums.length ? Math.max(...nums) : 0) + 1).padStart(4, '0');
     }
 
-    // 2. CLIENTS (detailed cards with photo, or compact table)
-    function renderClients(main, card) {
-      clientsCard = card;
-      const tabOn = 'bg-slate-900 text-white', tabOff = 'bg-transparent border border-slate-300';
-      main.innerHTML = `
-        <div class="p-4 rounded-xl shadow-sm ${card} flex flex-wrap gap-3 items-center justify-between">
-          <input type="text" value="${clientSearch}" oninput="clientSearch=this.value; renderClientList()" placeholder="Search by name, phone, or Client ID..." class="flex-1 min-w-[200px] px-3 py-2 text-xs rounded-lg border border-slate-300 bg-transparent" />
-          <select onchange="clientPaymentFilter=this.value; renderClientList()" class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900">
-            <option ${clientPaymentFilter === 'All' ? 'selected' : ''}>All</option>
-            <option ${clientPaymentFilter === 'Paid in Full' ? 'selected' : ''}>Paid in Full</option>
-            <option ${clientPaymentFilter === 'Partially Paid' ? 'selected' : ''}>Partially Paid</option>
-            <option ${clientPaymentFilter === 'Unpaid' ? 'selected' : ''}>Unpaid</option>
-          </select>
-          <div class="flex gap-1 text-xs font-semibold">
-            <button onclick="clientView='cards'; renderClients(document.getElementById('main-content'), clientsCard)" class="px-3 py-2 rounded-lg ${clientView === 'cards' ? tabOn : tabOff}">Details</button>
-            <button onclick="clientView='table'; renderClients(document.getElementById('main-content'), clientsCard)" class="px-3 py-2 rounded-lg ${clientView === 'table' ? tabOn : tabOff}">Table</button>
-          </div>
-        </div>
-        <p id="clients-count" class="text-[11px] opacity-60"></p>
-        <div id="clients-list"></div>`;
-      renderClientList();
+    // ====== PAGED LISTS: 10 per page, search, sort, Details / Table view ======
+    const PAGE_SIZE = 10;
+    const listUI = {};   // remembers search / sort / page / view for each list page
+    const LIST_KEY = { 'clients': 'clients', 'under-process': 'under', 'completed': 'completed', 'payments': 'payments', 'documents': 'docs' };
+    let listCard = '';
+    const escAttr = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    const listState = (key) => listUI[key] || (listUI[key] = { q: '', sort: 'recent', page: 1, view: key === 'clients' ? 'cards' : 'table', filter: 'All' });
+    const SORT_OPTS = [['recent', 'Recently added'], ['name', 'Name (A–Z)'], ['due', 'Amount Due (high → low)'], ['service', 'Service (A–Z)'], ['date', 'Date Applied (newest)'], ['dateOld', 'Date Applied (oldest)']];
+
+    // fast lookups so 5,000+ clients stay quick
+    function makeIndex() {
+      const appsBy = {}, paysBy = {}, paidByApp = {}, clientById = {};
+      state.clients.forEach(c => { clientById[c.id] = c; });
+      state.applications.forEach(a => { (appsBy[a.clientId] = appsBy[a.clientId] || []).push(a); });
+      state.payments.forEach(p => {
+        (paysBy[p.clientId] = paysBy[p.clientId] || []).push(p);
+        if (p.applicationId) paidByApp[p.applicationId] = (paidByApp[p.applicationId] || 0) + Number(p.amount || 0);
+      });
+      return { appsBy, paysBy, paidByApp, clientById };
+    }
+    function finIx(ix, cid) {
+      const apps = ix.appsBy[cid] || [], pays = ix.paysBy[cid] || [];
+      const totalFees = apps.reduce((s, a) => s + Number(a.totalFees || 0), 0);
+      const totalPaid = pays.reduce((s, p) => s + Number(p.amount || 0), 0);
+      const balance = Math.max(0, totalFees - totalPaid);
+      let status = 'Unpaid';
+      if (totalFees === 0 || (totalPaid >= totalFees && totalFees > 0)) status = 'Paid in Full';
+      else if (totalPaid > 0) status = 'Partially Paid';
+      const latestApplied = apps.reduce((m, a) => (a.applicationDate && a.applicationDate > m ? a.applicationDate : m), '');
+      return { totalFees, totalPaid, balance, status, appCount: apps.length, primaryService: apps[0]?.serviceName || '—', latestApplied };
     }
 
-    function renderClientList() {
-      const card = clientsCard;
-      const q = clientSearch.toLowerCase();
-      const list = state.clients.filter(c => {
-        const matchQ = !q || (c.fullName || '').toLowerCase().includes(q) || String(c.phone || '').includes(q) || String(c.id).toLowerCase().includes(q);
-        const matchP = clientPaymentFilter === 'All' || getClientFin(c.id).status === clientPaymentFilter;
-        return matchQ && matchP;
-      });
-      document.getElementById('clients-count').textContent = `Showing ${list.length} of ${state.clients.length} clients`;
-      const box = document.getElementById('clients-list');
+    const COLL = new Intl.Collator(undefined, { sensitivity: 'base' });
+    const byRecent = (a, b) => String(b.recent).localeCompare(String(a.recent));
+    const CMP = {
+      recent: byRecent,
+      name: (a, b) => COLL.compare(String(a.name), String(b.name)) || byRecent(a, b),
+      due: (a, b) => (b.due - a.due) || byRecent(a, b),
+      service: (a, b) => {
+        const x = a.service && a.service !== '—' ? a.service : '', y = b.service && b.service !== '—' ? b.service : '';
+        if (!x && y) return 1; if (x && !y) return -1;
+        return COLL.compare(x, y) || byRecent(a, b);
+      },
+      date: (a, b) => String(b.date || '').localeCompare(String(a.date || '')) || byRecent(a, b),
+      dateOld: (a, b) => {
+        if (!a.date && b.date) return 1; if (a.date && !b.date) return -1;
+        return String(a.date || '').localeCompare(String(b.date || '')) || byRecent(a, b);
+      }
+    };
 
-      if (clientView === 'cards') {
-        box.innerHTML = `<div class="grid grid-cols-1 xl:grid-cols-2 gap-4">${list.map(c => {
-          const f = getClientFin(c.id);
-          return `<div class="p-4 rounded-xl shadow-sm ${card} flex gap-4">
+    // ---- row builders ----
+    function clientRows(ix, u) {
+      return state.clients.map(c => {
+        const f = finIx(ix, c.id);
+        return { c, f, name: c.fullName || '', due: f.balance, service: f.primaryService, date: f.latestApplied, recent: (c.registrationDate || '') + '|' + c.id, search: [c.fullName, c.phone, c.id].join(' ').toLowerCase() };
+      }).filter(r => u.filter === 'All' || r.f.status === u.filter);
+    }
+    function appRows(ix, completed) {
+      return state.applications.filter(a => completed ? a.status === 'Completed' : a.status !== 'Completed').map(a => {
+        const c = ix.clientById[a.clientId];
+        const paid = ix.paidByApp[a.id] || 0;
+        return { a, c, paid, name: c?.fullName || '', due: Math.max(0, Number(a.totalFees || 0) - paid), service: a.serviceName || '', date: a.applicationDate || '',
+          recent: (completed ? (a.completedDate || a.applicationDate || '') : (a.applicationDate || '')) + '|' + a.id,
+          search: [c?.fullName, c?.phone, a.clientId, a.id].join(' ').toLowerCase() };
+      });
+    }
+    function docRows(ix) {
+      return state.documents.map(d => {
+        const c = ix.clientById[d.clientId];
+        const f = c ? finIx(ix, c.id) : null;
+        return { d, c, f, name: d.clientName || c?.fullName || '', due: f ? f.balance : 0, service: f ? f.primaryService : '', date: f ? f.latestApplied : '',
+          recent: (d.uploadDate || '') + '|' + d.id, search: [d.clientName, c?.fullName, c?.phone, d.clientId, d.fileName].join(' ').toLowerCase() };
+      });
+    }
+
+    // ---- small html helpers ----
+    const TH = (s, extra = '') => `<th class="p-3.5 ${extra}">${s}</th>`;
+    const contactBtns = (c) => c ? `<a href="tel:${c.phone}" class="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white" title="Call"><i data-lucide="phone" class="w-3.5 h-3.5"></i></a>
+        <button onclick="openWhatsApp('${c.phone}', '${c.fullName}')" class="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white" title="WhatsApp"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>` : '';
+    const statusSelect = (a) => `<select onchange="updateAppStatus('${a.id}', this.value)" class="px-2 py-1 border rounded bg-white text-slate-900 text-[11px]">${APP_STATUSES.map(st => `<option ${a.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select>`;
+    const clientLink = (r) => r.c ? `<button onclick="navigate('client-profile', '${r.c.id}')" class="font-bold hover:underline text-left">${r.c.fullName}</button><div class="font-mono text-[10px] opacity-60">${r.c.id} • ${r.c.phone || ''}</div>` : '<span class="opacity-60">—</span>';
+
+    // ---- per-page definitions ----
+    const LIST_CFG = {
+      clients: {
+        unit: 'clients', empty: 'No clients found.',
+        filterHtml: (u) => `<select onchange="listFilter('clients', this.value)" class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900">${['All', 'Paid in Full', 'Partially Paid', 'Unpaid'].map(o => `<option ${u.filter === o ? 'selected' : ''}>${o}</option>`).join('')}</select>`,
+        build: (ix, u) => clientRows(ix, u),
+        card: (r, card) => { const c = r.c, f = r.f; return `<div class="p-4 rounded-xl shadow-sm ${card} flex gap-4">
             <button onclick="navigate('client-profile', '${c.id}')">${clientPhotoBox(c, 'w-24 h-32 rounded-lg text-2xl')}</button>
             <div class="flex-1 min-w-0 text-xs space-y-1">
               <div class="flex flex-wrap items-center gap-2">
@@ -1039,54 +1092,175 @@
               <p><strong>S/O:</strong> ${c.fatherName || '—'} • ${c.age || '—'} yrs • ${c.profession || '—'}</p>
               <p><strong>Phone:</strong> ${c.phone} ${c.email ? ' • <strong>Email:</strong> ' + c.email : ''}</p>
               <p class="break-words"><strong>Address:</strong> ${c.address || '—'}</p>
-              <p><strong>Service:</strong> ${f.primaryService}${f.appCount > 1 ? ' (+' + (f.appCount - 1) + ' more)' : ''}</p>
+              <p><strong>Service:</strong> ${f.primaryService}${f.appCount > 1 ? ' (+' + (f.appCount - 1) + ' more)' : ''}${f.latestApplied ? ' • <strong>Applied:</strong> ' + f.latestApplied : ''}</p>
               <p><strong>Fees:</strong> ${fmt(f.totalFees)} • <strong class="text-emerald-600">Paid:</strong> ${fmt(f.totalPaid)} • <strong class="text-rose-600">Balance:</strong> ${fmt(f.balance)}</p>
               <div class="flex items-center gap-1.5 pt-1">
                 <button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Full Profile</button>
-                <a href="tel:${c.phone}" class="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white" title="Call"><i data-lucide="phone" class="w-3.5 h-3.5"></i></a>
-                <button onclick="openWhatsApp('${c.phone}', '${c.fullName}')" class="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white" title="WhatsApp"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>
+                ${contactBtns(c)}
               </div>
-            </div>
-          </div>`;
-        }).join('') || `<div class="col-span-full p-8 text-center opacity-60">No clients found.</div>`}</div>`;
-      } else {
-        box.innerHTML = `<div class="rounded-xl shadow-sm overflow-hidden ${card}">
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr class="border-b border-slate-200/60 uppercase text-[10px] opacity-70">
-                  <th class="p-3.5">Client</th><th class="p-3.5">ID</th><th class="p-3.5">Phone</th>
-                  <th class="p-3.5">Service</th><th class="p-3.5">Fees</th><th class="p-3.5">Balance</th>
-                  <th class="p-3.5">Status</th><th class="p-3.5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-slate-200/40">
-                ${list.map(c => {
-                  const f = getClientFin(c.id);
-                  return `<tr class="hover:bg-slate-500/5">
-                    <td class="p-3.5 font-bold"><button onclick="navigate('client-profile', '${c.id}')" class="hover:underline text-left flex items-center gap-2">${clientPhotoBox(c, 'w-8 h-10 rounded text-[10px]')}${c.fullName}</button></td>
-                    <td class="p-3.5 font-mono text-[11px]">${c.id}</td>
-                    <td class="p-3.5">${c.phone}</td>
-                    <td class="p-3.5 max-w-[180px] truncate">${f.primaryService}</td>
-                    <td class="p-3.5 font-semibold">${fmt(f.totalFees)}</td>
-                    <td class="p-3.5 font-semibold text-rose-600">${fmt(f.balance)}</td>
-                    <td class="p-3.5">${badgeHtml(f.status)}</td>
-                    <td class="p-3.5 text-right">
-                      <div class="flex items-center justify-end gap-1.5">
-                        <button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View</button>
-                        <a href="tel:${c.phone}" class="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white" title="Call ${c.fullName}"><i data-lucide="phone" class="w-3.5 h-3.5"></i></a>
-                        <button onclick="openWhatsApp('${c.phone}', '${c.fullName}')" class="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white" title="WhatsApp"><i data-lucide="message-circle" class="w-3.5 h-3.5"></i></button>
-                      </div>
-                    </td>
-                  </tr>`;
-                }).join('') || `<tr><td colspan="8" class="p-8 text-center opacity-60">No clients found.</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-        </div>`;
+            </div></div>`; },
+        head: () => TH('Client') + TH('ID') + TH('Phone') + TH('Service') + TH('Applied') + TH('Fees') + TH('Balance') + TH('Status') + TH('Actions', 'text-right'),
+        row: (r) => { const c = r.c, f = r.f; return `<tr class="hover:bg-slate-500/5">
+            <td class="p-3.5 font-bold"><button onclick="navigate('client-profile', '${c.id}')" class="hover:underline text-left flex items-center gap-2">${clientPhotoBox(c, 'w-8 h-10 rounded text-[10px]')}${c.fullName}</button></td>
+            <td class="p-3.5 font-mono text-[11px]">${c.id}</td><td class="p-3.5">${c.phone}</td>
+            <td class="p-3.5 max-w-[180px] truncate">${f.primaryService}</td><td class="p-3.5">${f.latestApplied || '—'}</td>
+            <td class="p-3.5 font-semibold">${fmt(f.totalFees)}</td><td class="p-3.5 font-semibold text-rose-600">${fmt(f.balance)}</td>
+            <td class="p-3.5">${badgeHtml(f.status)}</td>
+            <td class="p-3.5 text-right"><div class="flex items-center justify-end gap-1.5"><button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View</button>${contactBtns(c)}</div></td></tr>`; }
+      },
+
+      under: {
+        unit: 'applications', empty: 'No applications under process.',
+        build: (ix) => appRows(ix, false),
+        card: (r, card) => { const a = r.a; return `<div class="p-4 rounded-xl shadow-sm ${card} text-xs space-y-1.5">
+            <div class="flex flex-wrap items-start justify-between gap-2"><div>${clientLink(r)}</div><span class="font-mono text-[10px] opacity-60">${a.id}</span></div>
+            <p><strong>Service:</strong> ${a.serviceName} • <strong>Dept:</strong> ${a.department || '—'}</p>
+            <p><strong>Applied:</strong> ${a.applicationDate || '—'} • <span class="font-semibold text-amber-600">${appDaysText(a)}</span></p>
+            <p><strong>Fees:</strong> ${fmt(a.totalFees)} • <strong class="text-emerald-600">Paid:</strong> ${fmt(r.paid)} • <strong class="text-rose-600">Balance:</strong> ${fmt(r.due)}</p>
+            <div class="flex flex-wrap items-center gap-1.5 pt-1">${statusSelect(a)}${r.c ? `<button onclick="navigate('client-profile', '${r.c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Profile</button>` : ''}${contactBtns(r.c)}</div></div>`; },
+        head: () => TH('App ID') + TH('Client') + TH('Service') + TH('Department') + TH('Applied') + TH('Days Gone') + TH('Balance') + TH('Status'),
+        row: (r) => { const a = r.a; return `<tr><td class="p-3.5 font-mono">${a.id}</td><td class="p-3.5">${clientLink(r)}</td><td class="p-3.5">${a.serviceName}</td><td class="p-3.5">${a.department || ''}</td>
+            <td class="p-3.5">${a.applicationDate || '—'}</td><td class="p-3.5 font-semibold text-amber-600">${appDaysText(a)}</td>
+            <td class="p-3.5 font-semibold text-rose-600">${fmt(r.due)}</td><td class="p-3.5">${statusSelect(a)}</td></tr>`; }
+      },
+
+      completed: {
+        unit: 'completed works', empty: 'No completed works yet.',
+        build: (ix) => appRows(ix, true),
+        card: (r, card) => { const a = r.a; return `<div class="p-4 rounded-xl shadow-sm ${card} text-xs space-y-1.5">
+            <div class="flex flex-wrap items-start justify-between gap-2"><div>${clientLink(r)}</div><span class="font-mono text-[10px] opacity-60">${a.id}</span></div>
+            <p><strong>Service:</strong> ${a.serviceName}</p>
+            <p><strong>Applied:</strong> ${a.applicationDate || '—'} • <strong>Completed:</strong> <span class="text-emerald-600 font-semibold">${a.completedDate || '—'}</span> • <span class="font-semibold">${appDaysText(a)}</span></p>
+            <p><strong>Fees:</strong> ${fmt(a.totalFees)} • <strong class="text-emerald-600">Received:</strong> ${fmt(r.paid)} • <strong class="text-rose-600">Balance:</strong> ${fmt(r.due)}</p>
+            <div class="flex items-center gap-1.5 pt-1">${r.c ? `<button onclick="navigate('client-profile', '${r.c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Profile</button>` : ''}${contactBtns(r.c)}</div></div>`; },
+        head: () => TH('Client') + TH('Service') + TH('Applied') + TH('Completed') + TH('Fees') + TH('Received') + TH('Balance'),
+        row: (r) => { const a = r.a; return `<tr><td class="p-3.5">${clientLink(r)}</td><td class="p-3.5">${a.serviceName}</td><td class="p-3.5">${a.applicationDate || '—'}</td>
+            <td class="p-3.5 text-emerald-600 font-semibold">${a.completedDate || '—'}</td><td class="p-3.5">${fmt(a.totalFees)}</td>
+            <td class="p-3.5 text-emerald-600">${fmt(r.paid)}</td><td class="p-3.5 text-rose-600 font-bold">${fmt(r.due)}</td></tr>`; }
+      },
+
+      payments: {
+        unit: 'clients', empty: 'No clients found.',
+        top: (card, u) => `<div class="flex flex-wrap justify-between items-center gap-2">
+          <div class="flex gap-1.5 flex-wrap">${['All', 'Paid in Full', 'Partially Paid', 'Unpaid'].map(tb => `<button onclick="listFilter('payments', '${tb}')" class="px-3 py-1.5 rounded-lg text-xs font-semibold ${u.filter === tb ? 'bg-amber-500 text-slate-900' : card}">${tb}</button>`).join('')}</div>
+          <button onclick="openPaymentModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">+ Record Payment</button>
+        </div>`,
+        build: (ix, u) => clientRows(ix, u),
+        card: (r, card) => { const c = r.c, f = r.f; return `<div class="p-4 rounded-xl shadow-sm ${card} text-xs space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2"><button onclick="navigate('client-profile', '${c.id}')" class="text-sm font-bold hover:underline text-left">${c.fullName}</button>${badgeHtml(f.status)}</div>
+            <p class="font-mono text-[10px] opacity-60">${c.id} • ${c.phone || ''}</p>
+            <p><strong>Service:</strong> ${f.primaryService}${f.appCount > 1 ? ' (+' + (f.appCount - 1) + ' more)' : ''}</p>
+            <p><strong>Total Fees:</strong> ${fmt(f.totalFees)} • <strong class="text-emerald-600">Paid:</strong> ${fmt(f.totalPaid)} • <strong class="text-rose-600">Balance:</strong> ${fmt(f.balance)}</p>
+            <div class="flex items-center gap-1.5 pt-1"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600 text-white">Add Payment</button><button onclick="navigate('client-profile', '${c.id}')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white">View Profile</button></div></div>`; },
+        head: () => TH('Client') + TH('ID') + TH('Phone') + TH('Service') + TH('Total Fees') + TH('Paid') + TH('Balance') + TH('Status') + TH('Action', 'text-right'),
+        row: (r) => { const c = r.c, f = r.f; return `<tr><td class="p-3.5 font-bold"><button onclick="navigate('client-profile', '${c.id}')" class="hover:underline text-left">${c.fullName}</button></td>
+            <td class="p-3.5 font-mono text-[11px]">${c.id}</td><td class="p-3.5">${c.phone || ''}</td><td class="p-3.5 max-w-[160px] truncate">${f.primaryService}</td>
+            <td class="p-3.5">${fmt(f.totalFees)}</td><td class="p-3.5 text-emerald-600">${fmt(f.totalPaid)}</td><td class="p-3.5 text-rose-600 font-bold">${fmt(f.balance)}</td>
+            <td class="p-3.5">${badgeHtml(f.status)}</td><td class="p-3.5 text-right"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px]">Add Payment</button></td></tr>`; }
+      },
+
+      docs: {
+        unit: 'documents', empty: 'No documents found.',
+        top: () => `<div class="flex justify-between items-center"><h2 class="text-sm font-bold">Client Documents & Affidavits (.docx only)</h2><button onclick="openDocModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">Upload Document</button></div>`,
+        build: (ix) => docRows(ix),
+        card: (r, card) => { const d = r.d; return `<div class="p-4 rounded-xl shadow-sm ${card} text-xs space-y-1.5">
+            <p class="text-sm font-bold break-words">${d.fileName}</p>
+            <p><strong>Client:</strong> ${r.c ? `<button onclick="navigate('client-profile', '${r.c.id}')" class="hover:underline font-semibold">${r.name}</button>` : r.name} ${r.c ? `<span class="font-mono text-[10px] opacity-60">(${r.c.id} • ${r.c.phone || ''})</span>` : ''}</p>
+            <p><strong>Type:</strong> ${d.docType} • <strong>Size:</strong> ${d.fileSize} • <strong>Uploaded:</strong> ${d.uploadDate || '—'}</p>
+            <div class="flex items-center gap-1.5 pt-1"><button onclick="downloadDoc('${d.id}')" class="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white text-[11px] font-semibold">Download</button><button onclick="deleteDoc('${d.id}')" class="px-2.5 py-1.5 rounded-lg bg-rose-100 text-rose-600 text-[11px] font-semibold">Delete</button></div></div>`; },
+        head: () => TH('File Name') + TH('Client') + TH('Type') + TH('Size') + TH('Uploaded') + TH('Actions', 'text-right'),
+        row: (r) => { const d = r.d; return `<tr><td class="p-3.5 font-semibold">${d.fileName}</td><td class="p-3.5">${r.c ? clientLink(r) : r.name}</td><td class="p-3.5">${d.docType}</td><td class="p-3.5">${d.fileSize}</td><td class="p-3.5">${d.uploadDate || '—'}</td>
+            <td class="p-3.5 text-right"><button onclick="downloadDoc('${d.id}')" class="px-2.5 py-1 rounded bg-blue-600 text-white text-[11px] mr-1">Download</button><button onclick="deleteDoc('${d.id}')" class="px-2.5 py-1 rounded bg-rose-100 text-rose-600 text-[11px]">Delete</button></td></tr>`; }
       }
+    };
+
+    // ---- shell + refresh ----
+    function renderList(key, main, card) {
+      listCard = card;
+      const cfg = LIST_CFG[key], u = listState(key);
+      const tabOn = 'bg-slate-900 text-white', tabOff = 'bg-transparent border border-slate-300';
+      main.innerHTML = `
+        ${cfg.top ? cfg.top(card, u) : ''}
+        <div id="list-toolbar-${key}" class="p-4 rounded-xl shadow-sm ${card} flex flex-wrap gap-3 items-center justify-between">
+          <input type="text" value="${escAttr(u.q)}" oninput="listSearch('${key}', this.value)" placeholder="Search by name, phone, or Client ID..." class="flex-1 min-w-[200px] px-3 py-2 text-xs rounded-lg border border-slate-300 bg-transparent" />
+          ${cfg.filterHtml ? cfg.filterHtml(u) : ''}
+          <select onchange="listSort('${key}', this.value)" class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900">
+            ${SORT_OPTS.map(([v, l]) => `<option value="${v}" ${u.sort === v ? 'selected' : ''}>Sort: ${l}</option>`).join('')}
+          </select>
+          <div class="flex gap-1 text-xs font-semibold">
+            <button onclick="listView('${key}', 'cards')" class="px-3 py-2 rounded-lg ${u.view === 'cards' ? tabOn : tabOff}">Details</button>
+            <button onclick="listView('${key}', 'table')" class="px-3 py-2 rounded-lg ${u.view === 'table' ? tabOn : tabOff}">Table</button>
+          </div>
+        </div>
+        <p id="list-count-${key}" class="text-[11px] opacity-60"></p>
+        <div id="list-body-${key}"></div>
+        <div id="list-pager-${key}" class="no-print"></div>`;
+      refreshList(key);
+    }
+
+    function refreshList(key) {
+      const body = document.getElementById('list-body-' + key);
+      if (!body) return;
+      const cfg = LIST_CFG[key], u = listState(key), card = listCard;
+      const ix = makeIndex();
+      let rows = cfg.build(ix, u);
+      const baseCount = rows.length;
+      const q = u.q.trim().toLowerCase();
+      if (q) rows = rows.filter(r => r.search.includes(q));
+      rows.sort(CMP[u.sort] || CMP.recent);
+
+      const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+      if (u.page > pages) u.page = pages;
+      if (u.page < 1) u.page = 1;
+      const start = (u.page - 1) * PAGE_SIZE;
+      const slice = rows.slice(start, start + PAGE_SIZE);
+
+      document.getElementById('list-count-' + key).textContent = rows.length
+        ? `Showing ${start + 1}–${start + slice.length} of ${rows.length} ${cfg.unit}${q ? ' (filtered from ' + baseCount + ')' : ''} • Page ${u.page} of ${pages}`
+        : `0 ${cfg.unit} found`;
+
+      if (!slice.length) {
+        body.innerHTML = `<div class="p-8 text-center opacity-60 rounded-xl ${card}">${cfg.empty}</div>`;
+      } else if (u.view === 'cards') {
+        body.innerHTML = `<div class="grid grid-cols-1 xl:grid-cols-2 gap-4">${slice.map(r => cfg.card(r, card)).join('')}</div>`;
+      } else {
+        body.innerHTML = `<div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs border-collapse">
+          <thead><tr class="border-b border-slate-200/60 uppercase text-[10px] opacity-70">${cfg.head()}</tr></thead>
+          <tbody class="divide-y divide-slate-200/40">${slice.map(r => cfg.row(r)).join('')}</tbody></table></div></div>`;
+      }
+      document.getElementById('list-pager-' + key).innerHTML = pagerHtml(key, u.page, pages);
       lucide.createIcons();
     }
+
+    function pagerHtml(key, page, pages) {
+      if (pages <= 1) return '';
+      const b = (label, p, disabled, active) => `<button ${disabled ? 'disabled' : ''} onclick="goPage('${key}', ${p})" class="px-3 py-1.5 rounded-lg text-xs font-semibold ${active ? 'bg-amber-500 text-slate-900' : 'border border-slate-300 bg-white text-slate-900'} ${disabled ? 'opacity-40 cursor-not-allowed' : 'hover:bg-amber-100'}">${label}</button>`;
+      let to = Math.min(pages, Math.max(1, page - 2) + 4), from = Math.max(1, to - 4);
+      let nums = '';
+      for (let p = from; p <= to; p++) nums += b(p, p, false, p === page);
+      return `<div class="flex flex-wrap items-center justify-center gap-1.5 pt-2">
+        ${b('« First', 1, page === 1)}${b('‹ Prev', page - 1, page === 1)}${nums}${b('Next ›', page + 1, page === pages)}${b('Last »', pages, page === pages)}
+        <span class="text-[11px] opacity-70 ml-2">Page ${page} of ${pages}</span>
+        <input type="number" min="1" max="${pages}" placeholder="Go to" onkeydown="if(event.key==='Enter') goPage('${key}', this.value)" class="w-20 px-2 py-1.5 text-xs rounded-lg border border-slate-300 bg-white text-slate-900" />
+      </div>`;
+    }
+
+    function goPage(key, p) {
+      listState(key).page = Math.max(1, Number(p) || 1);
+      refreshList(key);
+      document.getElementById('list-toolbar-' + key)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    function listSearch(key, v) { const u = listState(key); u.q = v; u.page = 1; refreshList(key); }
+    function listSort(key, v) { const u = listState(key); u.sort = v; u.page = 1; refreshList(key); }
+    function listView(key, v) { listState(key).view = v; renderList(key, document.getElementById('main-content'), listCard); }
+    function listFilter(key, v) { const u = listState(key); u.filter = v; u.page = 1; renderList(key, document.getElementById('main-content'), listCard); }
+
+    function renderClients(main, card) { renderList('clients', main, card); }
+    function renderUnderProcess(main, card) { renderList('under', main, card); }
+    function renderCompleted(main, card) { renderList('completed', main, card); }
+    function renderPayments(main, card) { renderList('payments', main, card); }
+    function renderDocuments(main, card) { renderList('docs', main, card); }
+
 
     // 2B. CLIENT PROFILE
     function renderClientProfile(main, card) {
@@ -1287,45 +1461,6 @@
       navigate('client-profile', cId);
     }
 
-    // 4. UNDER PROCESS
-    function renderUnderProcess(main, card) {
-      const apps = state.applications.filter(a => a.status !== 'Completed');
-      main.innerHTML = `<div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs">
-        <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">App ID</th><th class="p-3.5">Client</th><th class="p-3.5">Service</th><th class="p-3.5">Department</th><th class="p-3.5">Applied</th><th class="p-3.5">Days Gone</th><th class="p-3.5">Status</th></tr></thead>
-        <tbody class="divide-y divide-slate-200/40">${apps.map(a => {
-          const c = state.clients.find(x => x.id === a.clientId);
-          return `<tr><td class="p-3.5 font-mono">${a.id}</td><td class="p-3.5 font-bold">${c?.fullName || '—'}</td><td class="p-3.5">${a.serviceName}</td><td class="p-3.5">${a.department}</td><td class="p-3.5">${a.applicationDate || '—'}</td><td class="p-3.5 font-semibold text-amber-600">${appDaysText(a)}</td>
-          <td class="p-3.5"><select onchange="updateAppStatus('${a.id}', this.value)" class="px-2 py-1 border rounded bg-white text-slate-900">${APP_STATUSES.map(st => `<option ${a.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td></tr>`;
-        }).join('')}</tbody></table></div></div>`;
-    }
-
-    // 5. COMPLETED WORKS
-    function renderCompleted(main, card) {
-      const apps = state.applications.filter(a => a.status === 'Completed');
-      main.innerHTML = `<div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs">
-        <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">Client</th><th class="p-3.5">Service</th><th class="p-3.5">Completed</th><th class="p-3.5">Fees</th><th class="p-3.5">Received</th><th class="p-3.5">Balance</th></tr></thead>
-        <tbody class="divide-y divide-slate-200/40">${apps.map(a => {
-          const c = state.clients.find(x => x.id === a.clientId);
-          const paid = state.payments.filter(p => p.applicationId === a.id).reduce((s, p) => s + Number(p.amount || 0), 0);
-          return `<tr><td class="p-3.5 font-bold">${c?.fullName || '—'}</td><td class="p-3.5">${a.serviceName}</td><td class="p-3.5 text-emerald-600 font-semibold">${a.completedDate || '—'}</td><td class="p-3.5">${fmt(a.totalFees)}</td><td class="p-3.5 text-emerald-600">${fmt(paid)}</td><td class="p-3.5 text-rose-600 font-bold">${fmt(Math.max(0, a.totalFees - paid))}</td></tr>`;
-        }).join('')}</tbody></table></div></div>`;
-    }
-
-    // 6. PAYMENTS
-    function renderPayments(main, card) {
-      main.innerHTML = `
-        <div class="flex flex-wrap justify-between items-center gap-2">
-          <div class="flex gap-1.5 flex-wrap">${['All', 'Paid in Full', 'Partially Paid', 'Unpaid'].map(t => `<button onclick="paymentTab='${t}'; renderPage()" class="px-3 py-1.5 rounded-lg text-xs font-semibold ${paymentTab === t ? 'bg-amber-500 text-slate-900' : card}">${t}</button>`).join('')}</div>
-          <button onclick="openPaymentModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">+ Record Payment</button>
-        </div>
-        <div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs">
-          <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">Client</th><th class="p-3.5">Total Fees</th><th class="p-3.5">Paid</th><th class="p-3.5">Balance</th><th class="p-3.5">Status</th><th class="p-3.5 text-right">Action</th></tr></thead>
-          <tbody class="divide-y divide-slate-200/40">${state.clients.filter(c => paymentTab === 'All' || getClientFin(c.id).status === paymentTab).map(c => {
-            const f = getClientFin(c.id);
-            return `<tr><td class="p-3.5 font-bold">${c.fullName}</td><td class="p-3.5">${fmt(f.totalFees)}</td><td class="p-3.5 text-emerald-600">${fmt(f.totalPaid)}</td><td class="p-3.5 text-rose-600 font-bold">${fmt(f.balance)}</td><td class="p-3.5">${badgeHtml(f.status)}</td><td class="p-3.5 text-right"><button onclick="openPaymentModal('${c.id}')" class="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px]">Add Payment</button></td></tr>`;
-          }).join('')}</tbody></table></div></div>`;
-    }
-
     // 7. SERVICES
     function renderServices(main, card) {
       main.innerHTML = `
@@ -1341,16 +1476,6 @@
           </div>`).join('')}</div>`;
     }
 
-    // 8. DOCUMENTS
-    function renderDocuments(main, card) {
-      main.innerHTML = `
-        <div class="flex justify-between items-center"><h2 class="text-sm font-bold">Client Documents & Affidavits (.docx only)</h2><button onclick="openDocModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 text-slate-900">Upload Document</button></div>
-        <div class="rounded-xl shadow-sm overflow-hidden ${card}"><div class="overflow-x-auto"><table class="w-full text-left text-xs">
-          <thead><tr class="border-b opacity-70 uppercase text-[10px]"><th class="p-3.5">File Name</th><th class="p-3.5">Client</th><th class="p-3.5">Type</th><th class="p-3.5">Size</th><th class="p-3.5 text-right">Actions</th></tr></thead>
-          <tbody class="divide-y divide-slate-200/40">${state.documents.map(d => `
-            <tr><td class="p-3.5 font-semibold">${d.fileName}</td><td class="p-3.5">${d.clientName}</td><td class="p-3.5">${d.docType}</td><td class="p-3.5">${d.fileSize}</td>
-            <td class="p-3.5 text-right"><button onclick="downloadDoc('${d.id}')" class="px-2.5 py-1 rounded bg-blue-600 text-white text-[11px] mr-1">Download</button><button onclick="deleteDoc('${d.id}')" class="px-2.5 py-1 rounded bg-rose-100 text-rose-600 text-[11px]">Delete</button></td></tr>`).join('')}</tbody></table></div></div>`;
-    }
 
     // 8B. E-FORM
     function renderEForms(main, card) {
